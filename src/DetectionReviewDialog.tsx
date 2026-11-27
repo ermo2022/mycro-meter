@@ -5,7 +5,7 @@ import type { Point } from './measurementCsv'
 
 export type DetectionReviewItem = OrientedBox & {
   id: string
-  recovery?: 'contrast' | 'rim'
+  recovery?: 'contrast' | 'rim' | 'relaxed'
   source?: 'direct' | 'watershed'
 }
 

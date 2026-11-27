@@ -161,7 +161,7 @@ test('partial valley splitting falls back without duplicating matches or votes',
   const histogram = new Array(256).fill(0)
   histogram[40] = 1
   const reference = { width: 44, height: 40, q: 1.1, area: 1600, histogram, outline: [], polarity: 'dark' }
-  const referenceBox = { centerX: 10, centerY: 10, width: 20, height: 20, angle: 0 }
+  const referenceBox = { centerX: 10, centerY: 10, width: 44, height: 40, angle: 0 }
   try {
     contours.push_back(cluster)
     cv.drawContours(mask, contours, 0, new cv.Scalar(255), cv.FILLED)
@@ -236,7 +236,7 @@ test('ensemble votes count distinct pipelines rather than duplicate contours', (
   const histogram = new Array(256).fill(0)
   histogram[40] = 1
   const reference = { width: 40, height: 40, q: 1, area: 1600, histogram, outline: [], polarity: 'dark' }
-  const referenceBox = { centerX: 10, centerY: 10, width: 20, height: 20, angle: 0 }
+  const referenceBox = { centerX: 10, centerY: 10, width: 40, height: 40, angle: 0 }
   try {
     for (const scenario of [
       { counts: [4, 0, 0, 0], minVotes: 1, expected: 1 },
@@ -332,7 +332,7 @@ test('pipeline diagnostics distinguish rejection gates without an observer', () 
     for (const pipeline of result.diagnostics.pipelines) {
       assert.deepEqual({ ...pipeline, name: undefined }, {
         name: undefined, generated: 6, frameRejected: 1, areaRejected: 1,
-        geometryRejected: 1, appearanceRejected: 1, shapeRejected: 1, splitRejected: 0, votingGroups: 1,
+        geometryRejected: 2, appearanceRejected: 1, shapeRejected: 0, splitRejected: 0, votingGroups: 1,
       })
     }
   } finally {
@@ -352,7 +352,7 @@ test('final boxes obey both reference-side limits, including rotated and downsca
     const rgba = new cv.Mat(300 * scale, 300 * scale, cv.CV_8UC4, new cv.Scalar(40, 40, 40, 255))
     const referenceBox = { centerX: -100, centerY: -100, width: rotated ? 40 : 80, height: rotated ? 80 : 40, angle: rotated ? 90 : 0 }
     try {
-      for (const [length, width, expected] of [[160, 80, 1], [162, 80, 0], [160, 82, 0]]) {
+      for (const [length, width, expected] of [[160, 80, 0], [162, 80, 0], [160, 82, 0]]) {
         // A sparse L-shaped contour passes area, Q and appearance despite its large box.
         const points = [60, 60, 60 + length, 60, 60 + length, 70, 70, 70, 70, 60 + width, 60, 60 + width]
         const coordinates = []
@@ -537,6 +537,42 @@ test('single-pipeline matching is the default and skips ensemble filters regardl
   }
 })
 
+test('NL-means retains processing resolution and a complementary adaptive neighborhood', () => {
+  const width = 1800
+  const height = 40
+  const rgba = new cv.Mat(height, width, cv.CV_8UC4, new cv.Scalar(40, 40, 40, 255))
+  const histogram = new Array(256).fill(0)
+  histogram[40] = 1
+  const reference = { width: 20, height: 20, q: 1, area: 400, histogram, outline: [], polarity: 'dark' }
+  const referenceBox = { centerX: -100, centerY: -100, width: 20, height: 20, angle: 0 }
+  const calls = []
+  const tracked = new Proxy(cv, {
+    get(target, name) {
+      if (name === 'fastNlMeansDenoising') return (source, destination, strength, templateWindow, searchWindow) => {
+        calls.push({ width: source.cols, height: source.rows, strength, templateWindow, searchWindow })
+        source.copyTo(destination)
+      }
+      return target[name]
+    },
+  })
+  try {
+    matchSporePixels(tracked, rgba, reference, referenceBox, 1, undefined, {
+      mask: 'adaptive',
+      correctIllumination: false,
+      tuning: { smoothing: 0, sensitivity: 5, sizeTolerance: 20, multiPipeline: true, minVotes: 4 },
+    })
+    assert.deepEqual(calls, [{
+      width,
+      height,
+      strength: 8,
+      templateWindow: 7,
+      searchWindow: 21,
+    }])
+  } finally {
+    rgba.delete()
+  }
+})
+
 test('tuned matching returns copied contours in source coordinates after downscaling', () => {
   const { rgba, rect, reference } = matchingFixture()
   const reduced = new cv.Mat()
@@ -608,7 +644,7 @@ test('smoothing and boundary sliders control Gaussian scale and polarity-aware t
     calls.sigmas.length = 0
     matchSporePixels(tracked, rgba, reference, rect, 1, undefined, { ...options, tuning: { ...options.tuning, smoothing: 0 } })
     assert.ok(!calls.sigmas.includes(reference.height * 0.08))
-    for (const [polarity, expected] of [['dark', [1, -1, 1]], ['bright', [9, 11, 9]]]) {
+    for (const [polarity, expected] of [['dark', [1, -1, -1]], ['bright', [9, 11, 11]]]) {
       calls.offsets.length = 0
       matchSporePixels(tracked, rgba, { ...reference, polarity }, rect, 1, undefined, {
         ...options, tuning: { ...options.tuning, multiPipeline: true },
@@ -617,6 +653,41 @@ test('smoothing and boundary sliders control Gaussian scale and polarity-aware t
     }
   } finally {
     rgba.delete()
+  }
+})
+
+test('multi-pipeline keeps shape-tolerant proposals as reviewable recoveries', () => {
+  const rgba = new cv.Mat(160, 200, cv.CV_8UC4, new cv.Scalar(40, 40, 40, 255))
+  const contour = cv.matFromArray(4, 1, cv.CV_32SC2, [60, 60, 114, 60, 114, 100, 60, 100])
+  const histogram = new Array(256).fill(0)
+  histogram[40] = 1
+  const reference = { width: 40, height: 40, q: 1, area: 1600, histogram, outline: [], polarity: 'dark' }
+  const referenceBox = { centerX: 10, centerY: 10, width: 40, height: 40, angle: 0 }
+  let pipeline = 0
+  const tracked = new Proxy(cv, {
+    get(target, name) {
+      if (name === 'findContours') return (...args) => {
+        if (args[3] === cv.RETR_LIST) {
+          if (pipeline++ === 0) args[1].push_back(contour)
+          return
+        }
+        return target.findContours(...args)
+      }
+      return target[name]
+    },
+  })
+  try {
+    const result = matchSporePixels(tracked, rgba, reference, referenceBox, 1, undefined, {
+      mask: 'adaptive',
+      correctIllumination: false,
+      tuning: { smoothing: 0, sensitivity: 5, sizeTolerance: 45, multiPipeline: true, minVotes: 1 },
+    })
+    assert.equal(result.matches.length, 1)
+    assert.equal(result.matches[0].recovery, 'relaxed')
+    assert.equal(result.diagnostics.groups[0].outcome, 'accepted')
+  } finally {
+    rgba.delete()
+    contour.delete()
   }
 })
 
@@ -677,6 +748,7 @@ test('contrast-relative matching is opt-in and flags brightness-shift recoveries
     assert.equal(enabled.matches.length, 1)
     assert.equal(enabled.matches[0].recovery, 'contrast')
     assert.ok(enabled.matches[0].distance >= DIRECT_LIMITS.maxDistance)
+    assert.ok(enabled.matches[0].relativeDistance < DIRECT_LIMITS.maxDistance)
     assert.ok(Math.abs(enabled.matches[0].centerX - 180.5) < 2)
     assert.deepEqual(matchSporePixels(cv, rgba, reference, rect, 1, undefined, { ...options, tuning: { ...options.tuning, relativeContrast: false, recoverIncompleteRims: false } }), baseline)
   } finally {

@@ -5,7 +5,7 @@ import { analyzeReferencePatch, extractPatch, type CvMat, type ReferenceFeatures
 type OpenCv = typeof import('@techstark/opencv-js')
 type RotatedRect = ReturnType<OpenCv['minAreaRect']>
 
-export type SporeMatch = OrientedBox & { id: string; area: number; q: number; distance: number; source: 'direct' | 'watershed'; outline: GeometryPoint[]; recovery?: 'contrast' | 'rim' }
+export type SporeMatch = OrientedBox & { id: string; area: number; q: number; distance: number; relativeDistance?: number; source: 'direct' | 'watershed'; outline: GeometryPoint[]; recovery?: 'contrast' | 'rim' | 'relaxed' }
 export type PipelineName = 'Gaussian adaptive' | 'Bilateral sensitive' | 'NL-means adaptive' | 'Edge outlines'
 export type PipelineDiagnostics = {
   name: PipelineName
@@ -54,6 +54,7 @@ export const WATERSHED_LIMITS: MatchLimits = { minArea: 0.8, maxArea: 1.2, maxDi
 const NOISE_AREA_RATIO = 0.6
 const OVERSIZE_AREA_RATIO = 4
 export const MAX_PROCESSING_SIDE = 3000
+export const MAX_NL_MEANS_SIDE = 3000
 
 /** Equivalent to cv.compareHist(HISTCMP_BHATTACHARYYA) for histograms that each sum to 1. */
 export function bhattacharyyaDistance(first: number[], second: number[]) {
@@ -414,6 +415,27 @@ function fillAndOpenMask(cv: OpenCv, rawMask: CvMat, kernel: CvMat, applyOpen: b
   }
 }
 
+function fastNlMeansAtLimitedResolution(cv: OpenCv, source: CvMat, destination: CvMat) {
+  const reduction = Math.min(1, MAX_NL_MEANS_SIDE / Math.max(source.cols, source.rows))
+  if (reduction === 1) {
+    cv.fastNlMeansDenoising(source, destination, 8, 7, 21)
+    return
+  }
+
+  const small = new cv.Mat()
+  const denoisedSmall = new cv.Mat()
+  try {
+    const width = Math.max(1, Math.round(source.cols * reduction))
+    const height = Math.max(1, Math.round(source.rows * reduction))
+    cv.resize(source, small, new cv.Size(width, height), 0, 0, cv.INTER_AREA)
+    cv.fastNlMeansDenoising(small, denoisedSmall, 8, 7, 21)
+    cv.resize(denoisedSmall, destination, new cv.Size(source.cols, source.rows), 0, 0, cv.INTER_LINEAR)
+  } finally {
+    small.delete()
+    denoisedSmall.delete()
+  }
+}
+
 function buildEnsembleMasks(cv: OpenCv, baseGray: CvMat, blurred: CvMat, edges: CvMat, reference: ReferenceFeatures, scale: number, sensitivity = 5): CvMat[] {
   const polarityFlag = reference.polarity === 'dark' ? cv.THRESH_BINARY_INV : cv.THRESH_BINARY
   const adaptiveOffset = reference.polarity === 'dark' ? 10 - sensitivity : sensitivity
@@ -446,9 +468,9 @@ function buildEnsembleMasks(cv: OpenCv, baseGray: CvMat, blurred: CvMat, edges: 
     cv.adaptiveThreshold(biSmoothed, raw2, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, polarityFlag, bsSmall, sensitiveOffset)
     mask2 = fillAndOpenMask(cv, raw2, ellipse3, true, maxFillArea)
 
-    // Path 3: NL-Means (h=8) + Adaptive (large block) + Fill
-    cv.fastNlMeansDenoising(baseGray, nlm8, 8.0, 7, 21)
-    cv.adaptiveThreshold(nlm8, raw3, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, polarityFlag, bsLarge, adaptiveOffset)
+    // Limit NL-means' costly search area. The threshold result is returned at processing resolution.
+    fastNlMeansAtLimitedResolution(cv, baseGray, nlm8)
+    cv.adaptiveThreshold(nlm8, raw3, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, polarityFlag, bsSmall, sensitiveOffset)
     mask3 = fillAndOpenMask(cv, raw3, ellipse3, false, maxFillArea)
 
     // Polarity-independent boundaries can survive when intensity masks merge or fragment.
@@ -473,15 +495,30 @@ function buildEnsembleMasks(cv: OpenCv, baseGray: CvMat, blurred: CvMat, edges: 
 
 export function matchSporePixels(cv: OpenCv, source: CvMat, reference: ReferenceFeatures, referenceBox: OrientedBox, scale = 1, observe?: MatchObserver, preprocessing: CandidatePreprocessing = {}): SporeMatchResult {
   const referenceArea = reference.area * scale * scale
-  const maximumLongSide = 2 * Math.max(referenceBox.width, referenceBox.height) * scale
-  const maximumShortSide = 2 * Math.min(referenceBox.width, referenceBox.height) * scale
-  const maxFillArea = referenceArea * OVERSIZE_AREA_RATIO
   const tuning = preprocessing.tuning
-  const relativeReference = tuning?.relativeContrast ? normalizeContrastHistogram(reference.histogram) : undefined
-  const directLimits = tuning ? { ...DIRECT_LIMITS, minArea: 1 - tuning.sizeTolerance / 100, maxArea: 1 + tuning.sizeTolerance / 100 } : DIRECT_LIMITS
-  const segmentLimits = tuning ? { ...WATERSHED_LIMITS, minArea: directLimits.minArea, maxArea: directLimits.maxArea } : WATERSHED_LIMITS
-  const blockSize = Math.max(11, 2 * Math.round(reference.width * scale) + 1)
+  const dimensionTolerance = tuning ? Math.max(0, tuning.sizeTolerance / 100) : 1
+  const referenceLongSide = Math.max(referenceBox.width, referenceBox.height) * scale
+  const referenceShortSide = Math.min(referenceBox.width, referenceBox.height) * scale
+  const minimumLongSide = referenceLongSide * Math.max(0.25, 1 - dimensionTolerance)
+  const maximumLongSide = referenceLongSide * (1 + dimensionTolerance)
+  const minimumShortSide = referenceShortSide * Math.max(0.25, 1 - dimensionTolerance)
+  const maximumShortSide = referenceShortSide * (1 + dimensionTolerance)
+  const maxFillArea = referenceArea * OVERSIZE_AREA_RATIO
   const useEnsemble = preprocessing.mask === 'adaptive' && tuning?.multiPipeline === true
+  const relativeReference = tuning?.relativeContrast ? normalizeContrastHistogram(reference.histogram) : undefined
+  const directLimits = tuning ? {
+    ...DIRECT_LIMITS,
+    minArea: 1 - tuning.sizeTolerance / 100,
+    maxArea: 1 + tuning.sizeTolerance / 100,
+    ...(useEnsemble ? { maxDistance: 0.45, qTolerance: 0.4 } : {}),
+  } : DIRECT_LIMITS
+  const segmentLimits = tuning ? {
+    ...WATERSHED_LIMITS,
+    minArea: directLimits.minArea,
+    maxArea: directLimits.maxArea,
+    ...(useEnsemble ? { maxDistance: 0.4, qTolerance: 0.35 } : {}),
+  } : WATERSHED_LIMITS
+  const blockSize = Math.max(11, 2 * Math.round(reference.width * scale) + 1)
   const minVotes = useEnsemble ? Math.max(1, Math.min(4, tuning?.minVotes ?? 2)) : 1
   const diagnostics: MatchingDiagnostics | undefined = useEnsemble ? {
     minVotes,
@@ -549,7 +586,8 @@ export function matchSporePixels(cv: OpenCv, source: CvMat, reference: Reference
       trace(contour, 'rejected', kind, { reason: box.height <= 0 ? 'zeroHeight' : 'referenceOverlap' })
       return false
     }
-    if (box.width > maximumLongSide || box.height > maximumShortSide) {
+    if (box.width > maximumLongSide || box.height > maximumShortSide
+      || box.width < minimumLongSide || box.height < minimumShortSide) {
       trace(contour, 'rejected', kind, { reason: 'referenceDimensions' })
       rejectOutline(contour)
       return false
@@ -562,7 +600,7 @@ export function matchSporePixels(cv: OpenCv, source: CvMat, reference: Reference
     try {
       const histogram = analyzeReferencePatch(cv, patch).histogram
       distance = bhattacharyyaDistance(histogram, reference.histogram)
-      if (relativeReference && distance >= limits.maxDistance) {
+      if (relativeReference && distance >= DIRECT_LIMITS.maxDistance) {
         const relative = normalizeContrastHistogram(histogram)
         if (relative.span >= Math.max(4, relativeReference.span * 0.3)) relativeDistance = bhattacharyyaDistance(relative.histogram, relativeReference.histogram)
       }
@@ -571,6 +609,8 @@ export function matchSporePixels(cv: OpenCv, source: CvMat, reference: Reference
     }
     const q = box.width / box.height
     const histogramPassed = distance < limits.maxDistance || (relativeDistance !== undefined && relativeDistance < limits.maxDistance)
+    const strictHistogramPassed = distance < DIRECT_LIMITS.maxDistance || (relativeDistance !== undefined && relativeDistance < DIRECT_LIMITS.maxDistance)
+    const strictShapePassed = Math.abs(q - reference.q) <= reference.q * DIRECT_LIMITS.qTolerance
     trace(contour, 'evaluated', kind, {
       distance, ...(relativeDistance === undefined ? {} : { relativeDistance }), histogramPassed,
       qPassed: Math.abs(q - reference.q) <= reference.q * limits.qTolerance,
@@ -589,10 +629,13 @@ export function matchSporePixels(cv: OpenCv, source: CvMat, reference: Reference
       area: cv.contourArea(contour) / (scale * scale),
       q,
       distance,
+      ...(relativeDistance === undefined ? {} : { relativeDistance }),
       source: kind,
       id: `match-${targetList.length + 1}`,
       outline: outlineOf(contour),
-      ...(recovery ? { recovery } : distance >= limits.maxDistance ? { recovery: 'contrast' as const } : {}),
+      ...(recovery ? { recovery }
+        : useEnsemble && (!strictHistogramPassed || !strictShapePassed) ? { recovery: 'relaxed' as const }
+          : distance >= DIRECT_LIMITS.maxDistance ? { recovery: 'contrast' as const } : {}),
     })
     return true
   }
@@ -659,16 +702,18 @@ export function matchSporePixels(cv: OpenCv, source: CvMat, reference: Reference
 
       try {
         pathMask.copyTo(filled)
-        cv.findContours(pathMask, outlineContours, hierarchy, cv.RETR_CCOMP, cv.CHAIN_APPROX_SIMPLE)
-        for (let index = 0; index < outlineContours.size(); index += 1) {
-          const outlineContour = outlineContours.get(index)
-          try {
-            // Avoid flood-filling huge enclosing contours (e.g. microscope eyepiece ring) so spores inside remain visible.
-            if (cv.contourArea(outlineContour) <= maxFillArea) {
-              cv.drawContours(filled, outlineContours, index, new cv.Scalar(255), cv.FILLED)
+        if (!useEnsemble) {
+          cv.findContours(pathMask, outlineContours, hierarchy, cv.RETR_CCOMP, cv.CHAIN_APPROX_SIMPLE)
+          for (let index = 0; index < outlineContours.size(); index += 1) {
+            const outlineContour = outlineContours.get(index)
+            try {
+              // Avoid flood-filling huge enclosing contours (e.g. microscope eyepiece ring) so spores inside remain visible.
+              if (cv.contourArea(outlineContour) <= maxFillArea) {
+                cv.drawContours(filled, outlineContours, index, new cv.Scalar(255), cv.FILLED)
+              }
+            } finally {
+              outlineContour.delete()
             }
-          } finally {
-            outlineContour.delete()
           }
         }
         cv.findContours(filled, blobContours, hierarchy, cv.RETR_LIST, cv.CHAIN_APPROX_SIMPLE)
@@ -808,15 +853,19 @@ export function matchSporePixels(cv: OpenCv, source: CvMat, reference: Reference
         let bestIoU = 0
         for (const group of voteGroups) {
           const iou = boxIntersectionOverUnion(cv, candidate, group.representative)
-          if (iou >= 0.5 && iou > bestIoU) {
+          if (iou >= 0.35 && iou > bestIoU) {
             bestIoU = iou
             matchedGroup = group
           }
         }
         if (matchedGroup) {
           matchedGroup.pipelines.add(pathIdx)
-          if ((matchedGroup.representative.source === 'watershed' && candidate.source === 'direct')
-            || (matchedGroup.representative.source === candidate.source && candidate.distance < matchedGroup.representative.distance)) {
+          if ((!candidate.recovery && matchedGroup.representative.recovery)
+            || (Boolean(candidate.recovery) === Boolean(matchedGroup.representative.recovery)
+              && ((matchedGroup.representative.source === 'watershed' && candidate.source === 'direct')
+                || (matchedGroup.representative.source === candidate.source
+                  && Math.min(candidate.distance, candidate.relativeDistance ?? Infinity)
+                    < Math.min(matchedGroup.representative.distance, matchedGroup.representative.relativeDistance ?? Infinity))))) {
             matchedGroup.representative = candidate
           }
         } else {
@@ -830,8 +879,9 @@ export function matchSporePixels(cv: OpenCv, source: CvMat, reference: Reference
 
     const rimRecoveries = matches.splice(0, matches.length)
     for (const group of voteGroups) {
+      const appearanceDistance = Math.min(group.representative.distance, group.representative.relativeDistance ?? Infinity)
       const outcome = group.pipelines.size >= minVotes ? 'accepted'
-        : useEnsemble && tuning?.relativeContrast && group.representative.distance < DIRECT_LIMITS.maxDistance * 0.65 ? 'tentative' : 'rejected'
+        : useEnsemble && tuning?.relativeContrast && appearanceDistance < DIRECT_LIMITS.maxDistance * 0.65 ? 'tentative' : 'rejected'
       if (diagnostics) {
         const { centerX, centerY, width, height, angle } = group.representative
         diagnostics.groups.push({
@@ -841,16 +891,16 @@ export function matchSporePixels(cv: OpenCv, source: CvMat, reference: Reference
         })
         for (const index of group.pipelines) diagnostics.pipelines[index].votingGroups += 1
       }
-      if (outcome === 'accepted') {
+      if (outcome === 'accepted' && !group.representative.recovery) {
         matches.push({
           ...group.representative,
           id: `match-${matches.length + 1}`,
         })
-      } else if (outcome === 'tentative') {
+      } else if (outcome === 'accepted' || outcome === 'tentative') {
         matches.push({
           ...group.representative,
           id: `match-${matches.length + 1}`,
-          recovery: 'contrast',
+          recovery: group.representative.recovery ?? 'contrast',
         })
       } else if (useEnsemble && rejectedOutlines.length < 500) {
         rejectedOutlines.push(group.representative.outline)
