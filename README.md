@@ -122,7 +122,9 @@ For a production verification, run `npm run build`, then `npm run preview` and t
 
 The app loads the checked-in, single-file `vendor/opencv.js` only when image analysis first needs it. After the first online visit, reload while online so the service worker controls the page, then run detection once to cache OpenCV for offline use. `public/opencv-inventory.json` lists the APIs detected in the TypeScript app and OpenCV-using Node tests and tuning script, and is included in release archives. The production build verifies that the inventory, build recipe, and binary still match. The full `@techstark/opencv-js` package supplies TypeScript declarations; its runtime is not shipped to the browser. OpenCV license notices are in `public/opencv-licenses.txt`.
 
-To rebuild the binary when the inventory or build recipe changes, install Python 3, CMake, Git, and Emscripten 4.0.17, and check out OpenCV at commit `40738fb16ceddb5fb3fea747585f7ce6abb0605b` (tag 5.0.0). Activate Emscripten, then run:
+With Node/npm dependencies installed and Python 3, CMake, and Git available, run `bash build-opencv.bash` to verify the current API inventory, build-recipe fingerprint, and binary hash. If verification fails, the script installs/activates Emscripten 4.0.17 and checks out OpenCV tag 5.0.0 under `extern/`, then rebuilds and runs validation, tests, and the production build. It stops on failure and retains the printed temporary build directory for diagnosis; successful builds remove only that temporary directory.
+
+Alternatively, to rebuild manually, install Emscripten 4.0.17 and check out OpenCV at commit `40738fb16ceddb5fb3fea747585f7ce6abb0605b` (tag 5.0.0). Activate Emscripten, then run:
 
 ```sh
 export OPENCV_SOURCE=/path/to/opencv
