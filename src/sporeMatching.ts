@@ -7,8 +7,8 @@ type RotatedRect = ReturnType<OpenCv['minAreaRect']>
 
 export type SporeMatch = OrientedBox & { id: string; area: number; q: number; distance: number; source: 'direct' | 'watershed'; outline: GeometryPoint[]; recovery?: 'contrast' | 'rim' }
 export type SporeMatchResult = { matches: SporeMatch[]; candidates: number; directCandidates: number; clusterCandidates: number; rejectedOutlines: GeometryPoint[][] }
-export type MatchingSettings = { smoothing: number; sensitivity: number; sizeTolerance: number; relativeContrast?: boolean; recoverIncompleteRims?: boolean }
-export const DEFAULT_MATCHING_SETTINGS: MatchingSettings = { smoothing: 2, sensitivity: 5, sizeTolerance: 45, relativeContrast: true, recoverIncompleteRims: true }
+export type MatchingSettings = { smoothing: number; sensitivity: number; sizeTolerance: number; relativeContrast?: boolean; recoverIncompleteRims?: boolean; multiPipeline?: boolean; minVotes?: number }
+export const DEFAULT_MATCHING_SETTINGS: MatchingSettings = { smoothing: 2, sensitivity: 5, sizeTolerance: 45, relativeContrast: true, recoverIncompleteRims: true, multiPipeline: false, minVotes: 2 }
 export type MatchLimits = { minArea: number; maxArea: number; maxDistance: number; qTolerance: number }
 export type MatchTrace = {
   stage: 'generated' | 'framePassed' | 'areaPassed' | 'geometry' | 'segmentAreaPassed' | 'evaluated' | 'rejected'
@@ -30,7 +30,7 @@ export type CandidatePreprocessing = {
 export const DEFAULT_CANDIDATE_PREPROCESSING: CandidatePreprocessing = { mask: 'adaptive', correctIllumination: true }
 
 export const DIRECT_LIMITS: MatchLimits = { minArea: 0.7, maxArea: 1.3, maxDistance: 0.3, qTolerance: 0.2 }
-// Watershed segments are held to tighter limits to avoid wishful matches.
+// Watershed and valley-split segments are held to tighter limits to avoid wishful matches.
 export const WATERSHED_LIMITS: MatchLimits = { minArea: 0.8, maxArea: 1.2, maxDistance: 0.25, qTolerance: 0.15 }
 const NOISE_AREA_RATIO = 0.6
 const OVERSIZE_AREA_RATIO = 4
@@ -119,6 +119,99 @@ function rotatedRectBox(cv: OpenCv, rect: RotatedRect): OrientedBox {
     height: Math.min(firstLength, secondLength),
     angle: normalizeBoxAngle(Math.atan2(end.y - start.y, end.x - start.x) * 180 / Math.PI),
   })
+}
+
+export function splitByConcavityValley(
+  cv: OpenCv,
+  binaryMask: CvMat,
+  contour: CvMat,
+  minDefectDepth: number,
+  maxNeckWidth: number,
+): CvMat[] {
+  if (contour.rows < 5) return []
+
+  const hullIndices = new cv.Mat()
+  const defects = new cv.Mat()
+  try {
+    cv.convexHull(contour, hullIndices, false, false)
+    if (hullIndices.rows < 3) return []
+
+    cv.convexityDefects(contour, hullIndices, defects)
+    if (defects.rows === 0) return []
+
+    const valleys: Array<{ x: number; y: number }> = []
+    const contourData = contour.data32S
+    const defectData = defects.data32S
+
+    for (let i = 0; i < defectData.length; i += 4) {
+      const farthestIdx = defectData[i + 2]
+      const depth = defectData[i + 3] / 256.0
+      if (depth > minDefectDepth) {
+        valleys.push({
+          x: contourData[farthestIdx * 2],
+          y: contourData[farthestIdx * 2 + 1],
+        })
+      }
+    }
+
+    if (valleys.length < 2) return []
+
+    const bounds = cv.boundingRect(contour)
+    const pad = 2
+    const x0 = Math.max(0, bounds.x - pad)
+    const y0 = Math.max(0, bounds.y - pad)
+    const w = Math.min(binaryMask.cols - x0, bounds.width + pad * 2)
+    const h = Math.min(binaryMask.rows - y0, bounds.height + pad * 2)
+
+    const localMask = new cv.Mat(h, w, cv.CV_8UC1, new cv.Scalar(0))
+    const singleVec = new cv.MatVector()
+    const emptyHierarchy = new cv.Mat()
+    const splitContours = new cv.MatVector()
+    const segments: CvMat[] = []
+
+    try {
+      singleVec.push_back(contour)
+      cv.drawContours(localMask, singleVec, 0, new cv.Scalar(255), cv.FILLED, cv.LINE_8, emptyHierarchy, 0, new cv.Point(-x0, -y0))
+
+      let cutsMade = 0
+      for (let i = 0; i < valleys.length; i += 1) {
+        for (let j = i + 1; j < valleys.length; j += 1) {
+          const dist = Math.hypot(valleys[i].x - valleys[j].x, valleys[i].y - valleys[j].y)
+          if (dist < maxNeckWidth) {
+            cv.line(
+              localMask,
+              new cv.Point(valleys[i].x - x0, valleys[i].y - y0),
+              new cv.Point(valleys[j].x - x0, valleys[j].y - y0),
+              new cv.Scalar(0),
+              3,
+              cv.LINE_8,
+            )
+            cutsMade += 1
+          }
+        }
+      }
+
+      if (cutsMade === 0) return []
+
+      cv.findContours(localMask, splitContours, emptyHierarchy, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE, new cv.Point(x0, y0))
+      if (splitContours.size() <= 1) return []
+
+      for (let i = 0; i < splitContours.size(); i += 1) {
+        segments.push(splitContours.get(i))
+      }
+      return segments
+    } finally {
+      localMask.delete()
+      singleVec.delete()
+      emptyHierarchy.delete()
+      splitContours.delete()
+    }
+  } catch {
+    return []
+  } finally {
+    hullIndices.delete()
+    defects.delete()
+  }
 }
 
 export function watershedSegments(cv: OpenCv, blurred: CvMat, contour: CvMat): CvMat[] {
@@ -268,31 +361,130 @@ export function correctCandidateIllumination(cv: OpenCv, gray: CvMat, referenceW
   }
 }
 
+function fillAndOpenMask(cv: OpenCv, rawMask: CvMat, kernel: CvMat, applyOpen: boolean, maxFillArea?: number): CvMat {
+  const closed = new cv.Mat()
+  const filled = new cv.Mat(rawMask.rows, rawMask.cols, cv.CV_8UC1, new cv.Scalar(0))
+  const contours = new cv.MatVector()
+  const hierarchy = new cv.Mat()
+  try {
+    cv.morphologyEx(rawMask, closed, cv.MORPH_CLOSE, kernel)
+    closed.copyTo(filled)
+    cv.findContours(closed, contours, hierarchy, cv.RETR_CCOMP, cv.CHAIN_APPROX_SIMPLE)
+    for (let index = 0; index < contours.size(); index += 1) {
+      const contour = contours.get(index)
+      try {
+        // Only fill interior holes of spore-sized blobs; skip giant enclosing loops (e.g. microscope eyepiece ring).
+        if (maxFillArea === undefined || cv.contourArea(contour) <= maxFillArea) {
+          cv.drawContours(filled, contours, index, new cv.Scalar(255), cv.FILLED)
+        }
+      } finally {
+        contour.delete()
+      }
+    }
+    if (applyOpen) {
+      cv.morphologyEx(filled, filled, cv.MORPH_OPEN, kernel)
+    }
+    return filled
+  } catch (error) {
+    filled.delete()
+    throw error
+  } finally {
+    closed.delete()
+    contours.delete()
+    hierarchy.delete()
+  }
+}
+
+function buildEnsembleMasks(cv: OpenCv, baseGray: CvMat, blurred: CvMat, reference: ReferenceFeatures, scale: number, sensitivity?: number): CvMat[] {
+  const polarityFlag = reference.polarity === 'dark' ? cv.THRESH_BINARY_INV : cv.THRESH_BINARY
+  const adaptiveOffset = sensitivity !== undefined
+    ? (reference.polarity === 'dark' ? 10 - sensitivity : sensitivity)
+    : 5
+  const maxFillArea = reference.area * scale * scale * OVERSIZE_AREA_RATIO
+
+  const bsLarge = Math.max(15, 2 * Math.round(reference.width * scale) + 1)
+  const bsSmall = Math.max(11, 2 * Math.round(reference.width * scale * 0.65) + 1)
+  const ellipse3 = cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(3, 3))
+
+  const biSmoothed = new cv.Mat()
+  const nlm8 = new cv.Mat()
+  const nlm25 = new cv.Mat()
+
+  const raw1 = new cv.Mat()
+  const raw2 = new cv.Mat()
+  const raw3 = new cv.Mat()
+  const raw4 = new cv.Mat()
+
+  let mask1: CvMat | undefined
+  let mask2: CvMat | undefined
+  let mask3: CvMat | undefined
+  let mask4: CvMat | undefined
+
+  try {
+    // Path 1: Primary Gaussian-smoothed adaptive threshold (matches browser baseline)
+    cv.adaptiveThreshold(blurred, raw1, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, polarityFlag, bsLarge, adaptiveOffset)
+    mask1 = fillAndOpenMask(cv, raw1, ellipse3, false, maxFillArea)
+
+    // Path 2: Bilateral (d=9, s=75) + Adaptive (smaller block) + Fill + Opening (3x3 ellipse)
+    cv.bilateralFilter(baseGray, biSmoothed, 9, 75, 75, cv.BORDER_DEFAULT)
+    cv.adaptiveThreshold(biSmoothed, raw2, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, polarityFlag, bsSmall, adaptiveOffset)
+    mask2 = fillAndOpenMask(cv, raw2, ellipse3, true, maxFillArea)
+
+    // Path 3: NL-Means (h=8) + Adaptive (large block) + Fill
+    cv.fastNlMeansDenoising(baseGray, nlm8, 8.0, 7, 21)
+    cv.adaptiveThreshold(nlm8, raw3, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, polarityFlag, bsLarge, adaptiveOffset)
+    mask3 = fillAndOpenMask(cv, raw3, ellipse3, false, maxFillArea)
+
+    // Path 4: NL-Means (h=25) + Adaptive (large block) + Fill + Opening (3x3 ellipse)
+    cv.fastNlMeansDenoising(baseGray, nlm25, 25.0, 7, 21)
+    cv.adaptiveThreshold(nlm25, raw4, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, polarityFlag, bsLarge, adaptiveOffset)
+    mask4 = fillAndOpenMask(cv, raw4, ellipse3, true, maxFillArea)
+
+    return [mask1, mask2, mask3, mask4]
+  } catch (error) {
+    mask1?.delete()
+    mask2?.delete()
+    mask3?.delete()
+    mask4?.delete()
+    throw error
+  } finally {
+    ellipse3.delete()
+    biSmoothed.delete()
+    nlm8.delete()
+    nlm25.delete()
+    raw1.delete()
+    raw2.delete()
+    raw3.delete()
+    raw4.delete()
+  }
+}
+
 export function matchSporePixels(cv: OpenCv, source: CvMat, reference: ReferenceFeatures, referenceBox: OrientedBox, scale = 1, observe?: MatchObserver, preprocessing: CandidatePreprocessing = {}): SporeMatchResult {
   const referenceArea = reference.area * scale * scale
+  const maxFillArea = referenceArea * OVERSIZE_AREA_RATIO
   const tuning = preprocessing.tuning
   const relativeReference = tuning?.relativeContrast ? normalizeContrastHistogram(reference.histogram) : undefined
   const directLimits = tuning ? { ...DIRECT_LIMITS, minArea: 1 - tuning.sizeTolerance / 100, maxArea: 1 + tuning.sizeTolerance / 100 } : DIRECT_LIMITS
   const segmentLimits = tuning ? { ...WATERSHED_LIMITS, minArea: directLimits.minArea, maxArea: directLimits.maxArea } : WATERSHED_LIMITS
   const blockSize = Math.max(11, 2 * Math.round(reference.width * scale) + 1)
+  const useEnsemble = preprocessing.mask === 'adaptive' && tuning?.multiPipeline === true
+  const minVotes = useEnsemble ? Math.max(1, Math.min(4, tuning?.minVotes ?? 2)) : 1
+
   const gray = new cv.Mat()
   const blurred = new cv.Mat()
   const otsuBinary = new cv.Mat()
   const edges = new cv.Mat()
   const adaptive = new cv.Mat()
-  const combined = new cv.Mat()
-  const filled = new cv.Mat(source.rows, source.cols, cv.CV_8UC1, new cv.Scalar(0))
-  const outlineContours = new cv.MatVector()
-  const blobContours = new cv.MatVector()
-  const rimContours = new cv.MatVector()
   const hierarchy = new cv.Mat()
   const kernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(3, 3))
   const matches: SporeMatch[] = []
   const rejectedOutlines: GeometryPoint[][] = []
+  const pipelineMatches: SporeMatch[][] = []
   let candidates = 0
   let directCandidates = 0
   let clusterCandidates = 0
   let corrected: CvMat | undefined
+  let pipelineMasks: CvMat[] = []
 
   const outlineOf = (contour: CvMat) => {
     const outline: GeometryPoint[] = []
@@ -316,14 +508,14 @@ export function matchSporePixels(cv: OpenCv, source: CvMat, reference: Reference
     }, contour)
   }
 
-  const evaluate = (contour: CvMat, limits: MatchLimits, kind: SporeMatch['source'], recovery?: SporeMatch['recovery']) => {
+  const evaluateInto = (targetList: SporeMatch[], contour: CvMat, limits: MatchLimits, kind: SporeMatch['source'], recovery?: SporeMatch['recovery']) => {
     const box = rotatedRectBox(cv, cv.minAreaRect(contour))
     if (box.height <= 0 || overlapsReference(box, referenceBox, scale)) {
       trace(contour, 'rejected', kind, { reason: box.height <= 0 ? 'zeroHeight' : 'referenceOverlap' })
       return false
     }
     const sourceBox = { ...box, centerX: box.centerX / scale, centerY: box.centerY / scale, width: box.width / scale, height: box.height / scale }
-    if (recovery && matches.some((match) => boxIntersectionOverUnion(cv, sourceBox, match) >= 0.5)) return false
+    if (recovery && (targetList.some((match) => boxIntersectionOverUnion(cv, sourceBox, match) >= 0.5) || matches.some((match) => boxIntersectionOverUnion(cv, sourceBox, match) >= 0.5))) return false
     const patch = extractPatch(cv, gray, box)
     let distance: number
     let relativeDistance: number | undefined
@@ -347,7 +539,7 @@ export function matchSporePixels(cv: OpenCv, source: CvMat, reference: Reference
       rejectOutline(contour)
       return false
     }
-    matches.push({
+    targetList.push({
       centerX: box.centerX / scale,
       centerY: box.centerY / scale,
       width: box.width / scale,
@@ -357,7 +549,7 @@ export function matchSporePixels(cv: OpenCv, source: CvMat, reference: Reference
       q,
       distance,
       source: kind,
-      id: `match-${matches.length + 1}`,
+      id: `match-${targetList.length + 1}`,
       outline: outlineOf(contour),
       ...(recovery ? { recovery } : distance >= limits.maxDistance ? { recovery: 'contrast' as const } : {}),
     })
@@ -377,7 +569,7 @@ export function matchSporePixels(cv: OpenCv, source: CvMat, reference: Reference
       const estimatedArea = cv.contourArea(hull)
       if (estimatedArea < 50 * scale * scale || areaGroup(estimatedArea, referenceArea, directLimits) !== 'direct') return false
       if (rimBoundarySupport(cv, contour, hull, Math.max(2, reference.height * 0.04) * scale) < 0.7) return false
-      if (!evaluate(contour, directLimits, 'direct', 'rim')) return false
+      if (!evaluateInto(matches, contour, directLimits, 'direct', 'rim')) return false
       candidates += 1
       directCandidates += 1
       return true
@@ -389,111 +581,263 @@ export function matchSporePixels(cv: OpenCv, source: CvMat, reference: Reference
   try {
     cv.cvtColor(source, gray, cv.COLOR_RGBA2GRAY)
     if (preprocessing.correctIllumination) corrected = correctCandidateIllumination(cv, gray, reference.width * scale)
-    if (tuning?.smoothing === 0) (corrected ?? gray).copyTo(blurred)
+    const baseGray = corrected ?? gray
+
+    if (tuning?.smoothing === 0) baseGray.copyTo(blurred)
     else if (tuning) {
       const sigma = Math.max(0.1, reference.height * scale * tuning.smoothing / 100)
-      cv.GaussianBlur(corrected ?? gray, blurred, new cv.Size(0, 0), sigma, sigma, cv.BORDER_REPLICATE)
-    } else cv.GaussianBlur(corrected ?? gray, blurred, new cv.Size(5, 5), 0, 0, cv.BORDER_REPLICATE)
+      cv.GaussianBlur(baseGray, blurred, new cv.Size(0, 0), sigma, sigma, cv.BORDER_REPLICATE)
+    } else cv.GaussianBlur(baseGray, blurred, new cv.Size(5, 5), 0, 0, cv.BORDER_REPLICATE)
+
     const otsu = cv.threshold(blurred, otsuBinary, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU)
     cv.Canny(blurred, edges, otsu * 0.5, otsu)
-    const adaptiveOffset = tuning ? (reference.polarity === 'dark' ? 10 - tuning.sensitivity : tuning.sensitivity) : 5
-    cv.adaptiveThreshold(blurred, adaptive, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, reference.polarity === 'dark' ? cv.THRESH_BINARY_INV : cv.THRESH_BINARY, blockSize, adaptiveOffset)
-    if (preprocessing.mask === 'edges') edges.copyTo(combined)
-    else if (preprocessing.mask === 'adaptive') adaptive.copyTo(combined)
-    else cv.bitwise_or(edges, adaptive, combined)
-    cv.morphologyEx(combined, combined, cv.MORPH_CLOSE, kernel)
-    cv.findContours(combined, outlineContours, hierarchy, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE)
-    // Spores are solid, so fill outlines before measuring area.
-    cv.drawContours(filled, outlineContours, -1, new cv.Scalar(255), cv.FILLED)
-    cv.findContours(filled, blobContours, hierarchy, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE)
 
-    for (let index = 0; index < blobContours.size(); index += 1) {
-      const contour = blobContours.get(index)
+    if (useEnsemble) {
+      pipelineMasks = buildEnsembleMasks(cv, baseGray, blurred, reference, scale, tuning?.sensitivity)
+    } else {
+      const singleMask = new cv.Mat()
+      const adaptiveOffset = tuning ? (reference.polarity === 'dark' ? 10 - tuning.sensitivity : tuning.sensitivity) : 5
+      cv.adaptiveThreshold(blurred, adaptive, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, reference.polarity === 'dark' ? cv.THRESH_BINARY_INV : cv.THRESH_BINARY, blockSize, adaptiveOffset)
+      if (preprocessing.mask === 'edges') edges.copyTo(singleMask)
+      else if (preprocessing.mask === 'adaptive') adaptive.copyTo(singleMask)
+      else cv.bitwise_or(edges, adaptive, singleMask)
+      cv.morphologyEx(singleMask, singleMask, cv.MORPH_CLOSE, kernel)
+      pipelineMasks = [singleMask]
+    }
+
+    const minDefectDepth = Math.max(4, reference.height * scale * 0.14)
+    const maxNeckWidth = Math.max(12, reference.height * scale * 0.85)
+
+    for (let pathIdx = 0; pathIdx < pipelineMasks.length; pathIdx += 1) {
+      const pathMask = pipelineMasks[pathIdx]
+      const pathResults: SporeMatch[] = []
+      const filled = new cv.Mat(source.rows, source.cols, cv.CV_8UC1, new cv.Scalar(0))
+      const outlineContours = new cv.MatVector()
+      const blobContours = new cv.MatVector()
+
       try {
-        trace(contour, 'generated', 'direct')
-        const bounds = cv.boundingRect(contour)
-        if (bounds.x <= 0 || bounds.y <= 0 || bounds.x + bounds.width >= source.cols || bounds.y + bounds.height >= source.rows) {
-          trace(contour, 'rejected', 'direct', { reason: 'frame' })
-          rejectOutline(contour)
-          continue
-        }
-        trace(contour, 'framePassed', 'direct')
-        const group = areaGroup(cv.contourArea(contour), referenceArea, directLimits)
-        if (group === 'reject') {
-          const ratio = cv.contourArea(contour) / referenceArea
-          rejectOutline(contour)
-          trace(contour, 'rejected', 'direct', { reason: ratio < NOISE_AREA_RATIO ? 'areaBelowNoise' : ratio > OVERSIZE_AREA_RATIO ? 'areaAboveMaximum' : 'areaBelowDirect' })
-          continue
-        }
-        trace(contour, 'areaPassed', 'direct')
-        candidates += 1
-        if (group === 'direct') {
-          directCandidates += 1
-          trace(contour, 'geometry', 'direct')
-          trace(contour, 'segmentAreaPassed', 'direct')
-          evaluate(contour, directLimits, 'direct')
-          continue
-        }
-        clusterCandidates += 1
-        const segments = watershedSegments(cv, blurred, contour)
-        if (!segments.length) {
-          trace(contour, 'rejected', 'watershed', { reason: 'watershedNoSegments' })
-          rejectOutline(contour)
-        }
-        for (const segment of segments) {
+        pathMask.copyTo(filled)
+        cv.findContours(pathMask, outlineContours, hierarchy, cv.RETR_CCOMP, cv.CHAIN_APPROX_SIMPLE)
+        for (let index = 0; index < outlineContours.size(); index += 1) {
+          const outlineContour = outlineContours.get(index)
           try {
-            trace(segment, 'geometry', 'watershed')
-            if (areaGroup(cv.contourArea(segment), referenceArea, segmentLimits) === 'direct') {
-              trace(segment, 'segmentAreaPassed', 'watershed')
-              evaluate(segment, segmentLimits, 'watershed')
-            } else {
-              trace(segment, 'rejected', 'watershed', { reason: 'segmentArea' })
-              rejectOutline(segment)
+            // Avoid flood-filling huge enclosing contours (e.g. microscope eyepiece ring) so spores inside remain visible.
+            if (cv.contourArea(outlineContour) <= maxFillArea) {
+              cv.drawContours(filled, outlineContours, index, new cv.Scalar(255), cv.FILLED)
             }
           } finally {
-            segment.delete()
+            outlineContour.delete()
+          }
+        }
+        cv.findContours(filled, blobContours, hierarchy, cv.RETR_LIST, cv.CHAIN_APPROX_SIMPLE)
+
+        for (let index = 0; index < blobContours.size(); index += 1) {
+          const contour = blobContours.get(index)
+          try {
+            trace(contour, 'generated', 'direct')
+            const bounds = cv.boundingRect(contour)
+            if (bounds.x <= 0 || bounds.y <= 0 || bounds.x + bounds.width >= source.cols || bounds.y + bounds.height >= source.rows) {
+              trace(contour, 'rejected', 'direct', { reason: 'frame' })
+              rejectOutline(contour)
+              continue
+            }
+            trace(contour, 'framePassed', 'direct')
+            const group = areaGroup(cv.contourArea(contour), referenceArea, directLimits)
+            if (group === 'reject') {
+              const ratio = cv.contourArea(contour) / referenceArea
+              rejectOutline(contour)
+              trace(contour, 'rejected', 'direct', { reason: ratio < NOISE_AREA_RATIO ? 'areaBelowNoise' : ratio > OVERSIZE_AREA_RATIO ? 'areaAboveMaximum' : 'areaBelowDirect' })
+              continue
+            }
+            trace(contour, 'areaPassed', 'direct')
+            candidates += 1
+            if (group === 'direct') {
+              directCandidates += 1
+              trace(contour, 'geometry', 'direct')
+              trace(contour, 'segmentAreaPassed', 'direct')
+              evaluateInto(pathResults, contour, directLimits, 'direct')
+              continue
+            }
+
+            clusterCandidates += 1
+
+            // First attempt native concavity-valley splitting along narrow touching necks
+            const valleySegments = splitByConcavityValley(cv, filled, contour, minDefectDepth, maxNeckWidth)
+            let fullyHandledByValley = valleySegments.length > 1
+
+            if (valleySegments.length > 1) {
+              for (const vSeg of valleySegments) {
+                try {
+                  const vGroup = areaGroup(cv.contourArea(vSeg), referenceArea, segmentLimits)
+                  if (vGroup === 'direct') {
+                    trace(vSeg, 'geometry', 'watershed')
+                    trace(vSeg, 'segmentAreaPassed', 'watershed')
+                    if (!evaluateInto(pathResults, vSeg, segmentLimits, 'watershed')) fullyHandledByValley = false
+                  } else if (vGroup === 'cluster') {
+                    const subWatershed = watershedSegments(cv, blurred, vSeg)
+                    if (!subWatershed.length) fullyHandledByValley = false
+                    for (const wsSeg of subWatershed) {
+                      try {
+                        trace(wsSeg, 'geometry', 'watershed')
+                        if (areaGroup(cv.contourArea(wsSeg), referenceArea, segmentLimits) === 'direct') {
+                          trace(wsSeg, 'segmentAreaPassed', 'watershed')
+                          if (!evaluateInto(pathResults, wsSeg, segmentLimits, 'watershed')) fullyHandledByValley = false
+                        } else {
+                          fullyHandledByValley = false
+                          trace(wsSeg, 'rejected', 'watershed', { reason: 'segmentArea' })
+                          rejectOutline(wsSeg)
+                        }
+                      } finally {
+                        wsSeg.delete()
+                      }
+                    }
+                  } else {
+                    fullyHandledByValley = false
+                    trace(vSeg, 'rejected', 'watershed', { reason: 'segmentArea' })
+                    rejectOutline(vSeg)
+                  }
+                } finally {
+                  vSeg.delete()
+                }
+              }
+            }
+
+            if (!fullyHandledByValley) {
+              const segments = watershedSegments(cv, blurred, contour)
+              const fallbackMatches: SporeMatch[] = []
+              if (!segments.length) {
+                trace(contour, 'rejected', 'watershed', { reason: 'watershedNoSegments' })
+                rejectOutline(contour)
+              }
+              for (const segment of segments) {
+                try {
+                  trace(segment, 'geometry', 'watershed')
+                  if (areaGroup(cv.contourArea(segment), referenceArea, segmentLimits) === 'direct') {
+                    trace(segment, 'segmentAreaPassed', 'watershed')
+                    evaluateInto(fallbackMatches, segment, segmentLimits, 'watershed')
+                  } else {
+                    trace(segment, 'rejected', 'watershed', { reason: 'segmentArea' })
+                    rejectOutline(segment)
+                  }
+                } finally {
+                  segment.delete()
+                }
+              }
+              for (const match of fallbackMatches) {
+                if (!pathResults.some((existing) => boxIntersectionOverUnion(cv, match, existing) >= 0.5)) {
+                  pathResults.push(match)
+                }
+              }
+            }
+          } finally {
+            contour.delete()
+          }
+        }
+
+        if (tuning?.recoverIncompleteRims && pathIdx === 0) {
+          for (let index = 0; index < blobContours.size(); index += 1) {
+            const contour = blobContours.get(index)
+            try {
+              recoverRim(contour)
+            } finally {
+              contour.delete()
+            }
           }
         }
       } finally {
-        contour.delete()
+        filled.delete()
+        outlineContours.delete()
+        blobContours.delete()
       }
+
+      pipelineMatches.push(pathResults)
     }
-    if (tuning?.recoverIncompleteRims) {
-      for (let index = 0; index < blobContours.size(); index += 1) {
-        const contour = blobContours.get(index)
-        try {
-          recoverRim(contour)
-        } finally {
-          contour.delete()
+
+    type VoteGroup = {
+      representative: SporeMatch
+      pipelines: Set<number>
+    }
+    const voteGroups: VoteGroup[] = []
+
+    for (const [pathIdx, pathResults] of pipelineMatches.entries()) {
+      for (const candidate of pathResults) {
+        let matchedGroup: VoteGroup | undefined
+        let bestIoU = 0
+        for (const group of voteGroups) {
+          const iou = boxIntersectionOverUnion(cv, candidate, group.representative)
+          if (iou >= 0.5 && iou > bestIoU) {
+            bestIoU = iou
+            matchedGroup = group
+          }
+        }
+        if (matchedGroup) {
+          matchedGroup.pipelines.add(pathIdx)
+          if ((matchedGroup.representative.source === 'watershed' && candidate.source === 'direct')
+            || (matchedGroup.representative.source === candidate.source && candidate.distance < matchedGroup.representative.distance)) {
+            matchedGroup.representative = candidate
+          }
+        } else {
+          voteGroups.push({
+            representative: candidate,
+            pipelines: new Set([pathIdx]),
+          })
         }
       }
     }
+
+    const rimRecoveries = matches.splice(0, matches.length)
+    for (const group of voteGroups) {
+      if (group.pipelines.size >= minVotes) {
+        matches.push({
+          ...group.representative,
+          id: `match-${matches.length + 1}`,
+        })
+      } else if (useEnsemble && tuning?.relativeContrast && group.representative.distance < DIRECT_LIMITS.maxDistance * 0.65) {
+        matches.push({
+          ...group.representative,
+          id: `match-${matches.length + 1}`,
+          recovery: 'contrast',
+        })
+      }
+    }
+
+    for (const rimMatch of rimRecoveries) {
+      if (!matches.some((existing) => boxIntersectionOverUnion(cv, rimMatch, existing) >= 0.5)) {
+        matches.push({
+          ...rimMatch,
+          id: `match-${matches.length + 1}`,
+        })
+      }
+    }
+
     if (tuning?.recoverIncompleteRims && preprocessing.mask !== 'edges') {
-      cv.morphologyEx(edges, edges, cv.MORPH_CLOSE, kernel)
-      cv.findContours(edges, rimContours, hierarchy, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE)
-      for (let index = 0; index < rimContours.size(); index += 1) {
-        const contour = rimContours.get(index)
-        try {
-          recoverRim(contour)
-        } finally {
-          contour.delete()
+      const rimContours = new cv.MatVector()
+      try {
+        cv.morphologyEx(edges, edges, cv.MORPH_CLOSE, kernel)
+        cv.findContours(edges, rimContours, hierarchy, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE)
+        for (let index = 0; index < rimContours.size(); index += 1) {
+          const contour = rimContours.get(index)
+          try {
+            recoverRim(contour)
+          } finally {
+            contour.delete()
+          }
         }
+      } finally {
+        rimContours.delete()
       }
     }
   } finally {
+    for (const mask of pipelineMasks) mask.delete()
     corrected?.delete()
     gray.delete()
     blurred.delete()
     otsuBinary.delete()
     edges.delete()
     adaptive.delete()
-    combined.delete()
-    filled.delete()
-    outlineContours.delete()
-    blobContours.delete()
-    rimContours.delete()
     hierarchy.delete()
     kernel.delete()
   }
+
   return { matches, candidates, directCandidates, clusterCandidates, rejectedOutlines }
 }

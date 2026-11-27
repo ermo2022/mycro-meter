@@ -82,6 +82,10 @@ test('full-image matching excludes the golden spore but keeps an identical nearb
     assert.equal(illuminationCorrections, 2)
     assert.equal(combinedMasks, 0)
     assert.deepEqual(result, matchSporePixels(cv, rgba, reference, rect, 1, undefined, { mask: 'adaptive', correctIllumination: true }))
+    const events = []
+    const traced = matchSporePixels(cv, rgba, reference, rect, 1, event => events.push(event), DEFAULT_CANDIDATE_PREPROCESSING)
+    assert.deepEqual(traced, result)
+    assert.ok(events.some(event => event.stage === 'evaluated'))
   } finally {
     rgba.delete()
     gray.delete()
@@ -140,6 +144,137 @@ test('watershedSegments splits two touching spores into image-coordinate contour
     binary.delete()
     contours.delete()
     hierarchy.delete()
+  }
+})
+
+test('partial valley splitting falls back without duplicating matches or votes', () => {
+  const rgba = new cv.Mat(120, 160, cv.CV_8UC4, new cv.Scalar(40, 40, 40, 255))
+  const mask = new cv.Mat(120, 160, cv.CV_8UC1, new cv.Scalar(0))
+  const cluster = cv.matFromArray(12, 1, cv.CV_32SC2, [
+    40, 40, 80, 40, 80, 56, 86, 56, 86, 40, 126, 40,
+    126, 80, 86, 80, 86, 64, 80, 64, 80, 80, 40, 80,
+  ])
+  const first = cv.matFromArray(4, 1, cv.CV_32SC2, [40, 40, 80, 40, 80, 80, 40, 80])
+  const second = cv.matFromArray(4, 1, cv.CV_32SC2, [86, 40, 126, 40, 126, 80, 86, 80])
+  const fragment = cv.matFromArray(4, 1, cv.CV_32SC2, [86, 40, 98, 40, 98, 80, 86, 80])
+  const contours = new cv.MatVector()
+  const histogram = new Array(256).fill(0)
+  histogram[40] = 1
+  const reference = { width: 44, height: 40, q: 1.1, area: 1600, histogram, outline: [], polarity: 'dark' }
+  const referenceBox = { centerX: 10, centerY: 10, width: 20, height: 20, angle: 0 }
+  try {
+    contours.push_back(cluster)
+    cv.drawContours(mask, contours, 0, new cv.Scalar(255), cv.FILLED)
+    const valleySegments = module.exports.splitByConcavityValley(cv, mask, cluster, 5.6, 34)
+    try {
+      assert.equal(valleySegments.length, 2)
+    } finally {
+      valleySegments.forEach(segment => segment.delete())
+    }
+    for (const scenario of [
+      { complete: false, minVotes: 1, expected: 2, watershedCalls: 1 },
+      { complete: true, minVotes: 1, expected: 2, watershedCalls: 0 },
+      { complete: false, minVotes: 2, expected: 0, watershedCalls: 1 },
+    ]) {
+      let thresholdCalls = 0
+      let watershedCalls = 0
+      let extractingValleySegments = false
+      const tracked = new Proxy(cv, {
+        get(target, name) {
+          if (name === 'adaptiveThreshold') return (source, destination) => {
+            destination.create(source.rows, source.cols, cv.CV_8UC1)
+            destination.setTo(new cv.Scalar(0))
+            if (thresholdCalls++ === 0) mask.copyTo(destination)
+          }
+          if (name === 'convexityDefects') return (...args) => {
+            target.convexityDefects(...args)
+            extractingValleySegments = true
+          }
+          if (name === 'findContours') return (...args) => {
+            if (extractingValleySegments) {
+              extractingValleySegments = false
+              // Simulate a valley cut that either preserves both bodies or damages the second.
+              args[1].push_back(first)
+              args[1].push_back(scenario.complete ? second : fragment)
+              return
+            }
+            return target.findContours(...args)
+          }
+          if (name === 'watershed') return (...args) => {
+            watershedCalls += 1
+            return target.watershed(...args)
+          }
+          return target[name]
+        },
+      })
+      const result = matchSporePixels(tracked, rgba, reference, referenceBox, 1, undefined, {
+        mask: 'adaptive',
+        tuning: { smoothing: 0, sensitivity: 5, sizeTolerance: 40, multiPipeline: true, minVotes: scenario.minVotes },
+      })
+      assert.equal(result.matches.length, scenario.expected, JSON.stringify({ scenario, result }))
+      assert.equal(watershedCalls, scenario.watershedCalls)
+      if (scenario.expected) {
+        const centers = result.matches.map(match => match.centerX).sort((a, b) => a - b)
+        assert.ok(Math.abs(centers[0] - 60.5) < 5 && Math.abs(centers[1] - 106.5) < 5, JSON.stringify(centers))
+      }
+    }
+  } finally {
+    rgba.delete()
+    mask.delete()
+    cluster.delete()
+    first.delete()
+    second.delete()
+    fragment.delete()
+    contours.delete()
+  }
+})
+
+test('ensemble votes count distinct pipelines rather than duplicate contours', () => {
+  const rgba = new cv.Mat(120, 160, cv.CV_8UC4, new cv.Scalar(40, 40, 40, 255))
+  const contour = cv.matFromArray(4, 1, cv.CV_32SC2, [40, 40, 80, 40, 80, 80, 40, 80])
+  const histogram = new Array(256).fill(0)
+  histogram[40] = 1
+  const reference = { width: 40, height: 40, q: 1, area: 1600, histogram, outline: [], polarity: 'dark' }
+  const referenceBox = { centerX: 10, centerY: 10, width: 20, height: 20, angle: 0 }
+  try {
+    for (const scenario of [
+      { counts: [4, 0, 0, 0], minVotes: 1, expected: 1 },
+      { counts: [4, 0, 0, 0], minVotes: 2, expected: 0 },
+      { counts: [2, 0, 0, 2], minVotes: 2, expected: 1 },
+      { counts: [2, 0, 0, 2], minVotes: 3, expected: 0 },
+      { counts: [1, 1, 1, 1], minVotes: 4, expected: 1 },
+    ]) {
+      let pipeline = 0
+      const tracked = new Proxy(cv, {
+        get(target, name) {
+          if (name === 'findContours') return (...args) => {
+            if (args[3] === cv.RETR_LIST) {
+              for (let index = 0; index < scenario.counts[pipeline]; index += 1) args[1].push_back(contour)
+              pipeline += 1
+              return
+            }
+            return target.findContours(...args)
+          }
+          return target[name]
+        },
+      })
+      const options = {
+        mask: 'adaptive',
+        tuning: { smoothing: 0, sensitivity: 5, sizeTolerance: 20, multiPipeline: true, minVotes: scenario.minVotes },
+      }
+      const result = matchSporePixels(tracked, rgba, reference, referenceBox, 1, undefined, options)
+      assert.equal(pipeline, 4)
+      assert.equal(result.matches.length, scenario.expected, JSON.stringify({ scenario, result }))
+      pipeline = 0
+      const events = []
+      const traced = matchSporePixels(tracked, rgba, reference, referenceBox, 1, event => events.push(event), options)
+      assert.deepEqual(traced, result, JSON.stringify(scenario))
+      assert.equal(pipeline, 4)
+      assert.equal(events.filter(event => event.stage === 'evaluated').length, scenario.counts.reduce((sum, count) => sum + count, 0))
+    }
+  } finally {
+    rgba.delete()
+    contour.delete()
   }
 })
 
@@ -208,6 +343,34 @@ function histogramForBox(rgba, box, scale = 1) {
     patch.delete()
   }
 }
+
+test('single-pipeline matching is the default and skips ensemble filters regardless of vote count', () => {
+  const { rgba, rect, reference } = matchingFixture()
+  const defaults = module.exports.DEFAULT_MATCHING_SETTINGS
+  const calls = { thresholds: 0, bilateral: 0, denoising: 0 }
+  const tracked = new Proxy(cv, {
+    get(target, name) {
+      if (name === 'adaptiveThreshold') return (...args) => { calls.thresholds += 1; return target.adaptiveThreshold(...args) }
+      if (name === 'bilateralFilter') return (...args) => { calls.bilateral += 1; return target.bilateralFilter(...args) }
+      if (name === 'fastNlMeansDenoising') return (...args) => { calls.denoising += 1; return target.fastNlMeansDenoising(...args) }
+      return target[name]
+    },
+  })
+  try {
+    for (const tuning of [undefined, defaults, { ...defaults, multiPipeline: false, minVotes: 4 }]) {
+      calls.thresholds = 0
+      calls.bilateral = 0
+      calls.denoising = 0
+      const options = { ...DEFAULT_CANDIDATE_PREPROCESSING, tuning }
+      const result = matchSporePixels(tracked, rgba, reference, rect, 1, undefined, options)
+      assert.equal(result.matches.length, 1)
+      assert.deepEqual(calls, { thresholds: 1, bilateral: 0, denoising: 0 })
+      assert.deepEqual(result, matchSporePixels(cv, rgba, reference, rect, 1, () => {}, options))
+    }
+  } finally {
+    rgba.delete()
+  }
+})
 
 test('tuned matching returns copied contours in source coordinates after downscaling', () => {
   const { rgba, rect, reference } = matchingFixture()
@@ -306,7 +469,7 @@ test('contrast-relative histograms match brightness shifts without changing the 
 
 test('initial and reset matching defaults use the reviewed Pluteus settings', () => {
   assert.deepEqual(module.exports.DEFAULT_MATCHING_SETTINGS, {
-    smoothing: 2, sensitivity: 5, sizeTolerance: 45, relativeContrast: true, recoverIncompleteRims: true,
+    smoothing: 2, sensitivity: 5, sizeTolerance: 45, relativeContrast: true, recoverIncompleteRims: true, multiPipeline: false, minVotes: 2,
   })
 })
 

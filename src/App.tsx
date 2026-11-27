@@ -1836,7 +1836,13 @@ function App() {
                 <div className="matching-options">
                   <label><input type="checkbox" checked={!!matchingSettings.relativeContrast} onChange={(event) => setMatchingSettings((current) => ({ ...current, relativeContrast: event.target.checked }))} />{t('Contrast-relative matching')}</label>
                   <label><input type="checkbox" checked={!!matchingSettings.recoverIncompleteRims} onChange={(event) => setMatchingSettings((current) => ({ ...current, recoverIncompleteRims: event.target.checked }))} />{t('Recover incomplete rims')}</label>
+                  <label><input type="checkbox" checked={!!matchingSettings.multiPipeline} onChange={(event) => setMatchingSettings((current) => ({ ...current, multiPipeline: event.target.checked }))} />{t('Multi-pipeline matching (slower)')}</label>
                 </div>
+                {matchingSettings.multiPipeline && <label className="detection-field">
+                  <span>{t('Minimum votes')}<output>{matchingSettings.minVotes ?? 2}/4</output></span>
+                  <input aria-label={t('Minimum votes')} type="range" min="1" max="4" step="1" value={matchingSettings.minVotes ?? 2} onChange={(event) => setMatchingSettings((current) => ({ ...current, minVotes: Number(event.target.value) }))} />
+                  <small>{t('Tentative recoveries may use fewer votes')}</small>
+                </label>}
                 <div className="matching-actions">
                   <label><input type="checkbox" checked={showRejectedOutlines} onChange={(event) => setShowRejectedOutlines(event.target.checked)} />{t('Show rejected outlines')}</label>
                   <button className="icon-button" type="button" title={t('Reset matching settings')} aria-label={t('Reset matching settings')} onClick={() => { setMatchingSettings({ ...DEFAULT_MATCHING_SETTINGS }); setShowRejectedOutlines(false) }}><RotateCcw size={16} aria-hidden="true" /></button>
