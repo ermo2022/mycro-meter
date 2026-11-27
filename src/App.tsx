@@ -1098,6 +1098,7 @@ function App() {
     setSelectedCalibrationPresetId(preset.id)
     setCalibrationPresetName(preset.name)
     setCalibration(preset.calibration)
+    collapseScale()
     applyDetectionAreaDefaults(preset.calibration, imageSize?.x ?? 0)
     setCalibrationDraft(null)
     setCalibrationLocked(false)
