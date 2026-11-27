@@ -356,6 +356,13 @@ kbd { min-width: 15px; padding: 1px 3px; color: #59695b; border: 1px solid #b2c2
 .spore-match-summary i.is-watershed { border-color: #2bb3e6; }
 .spore-match-summary i.is-tentative { border-color: #cf4791; border-style: dashed; }
 .spore-match-summary strong { margin-left: auto; font-family: var(--mono); font-weight: 500; }
+.matching-diagnostics { grid-column: 1 / -1; min-width: 0; margin-top: 8px; font-size: 11px; }
+.matching-diagnostics summary { cursor: pointer; padding: 6px 0; }
+.matching-diagnostics summary:focus-visible { outline: 2px solid #22826c; outline-offset: 2px; }
+.matching-diagnostics section { margin-top: 10px; }
+.matching-diagnostics dl { display: grid; gap: 4px; margin: 6px 0; }
+.matching-diagnostics dl > div { display: flex; justify-content: space-between; gap: 8px; }
+.matching-diagnostics dd { flex-shrink: 0; margin: 0; font-family: var(--mono); }
 .detection-export-controls { grid-column: 1 / -1; display: grid; gap: 8px; margin-top: 10px; padding-top: 8px; border-top: 1px solid #cbd3c9; }
 .detection-match-count { grid-column: 1 / -1; margin: 0; color: #33463b; font-size: 12px; }
 .detection-progress { flex: 0 0 auto; display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 8px 12px; color: #203d31; border-bottom: 1px solid var(--line); background: #edf4d6; font-size: 12px; font-weight: 600; }

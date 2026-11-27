@@ -334,6 +334,7 @@ function App() {
     values,
   )
   const referenceRect = sporeReference?.rect
+  const matchingDiagnostics = sporeReference?.matches?.diagnostics
   const tentativeMatchCount = sporeReference?.matches?.matches.filter((match) => match.recovery).length ?? 0
   const directSplitMatchCount = (sporeReference?.matches?.matches.length ?? 0) - tentativeMatchCount
   const exportableDetections: DetectionReviewItem[] = sporeReference?.matches
@@ -1853,6 +1854,32 @@ function App() {
                 <li><i className="is-watershed" aria-hidden="true" />{t('Split from clusters')}<strong>{sporeReference.matches.matches.filter((match) => match.source === 'watershed' && !match.recovery).length} · {t('{count} clusters', { count: sporeReference.matches.clusterCandidates })}</strong></li>
                 {(matchingSettings.relativeContrast || matchingSettings.recoverIncompleteRims) && <li><i className="is-tentative" aria-hidden="true" />{t('Tentative recoveries')}<strong>{sporeReference.matches.matches.filter((match) => match.recovery).length}</strong></li>}
               </ul>}
+              {expertMode && matchingDiagnostics && <details className="matching-diagnostics">
+                <summary>{t('Pipeline diagnostics')}</summary>
+                <p>{t('Votes count pipelines passing all checks, not confidence. Rejections count attempts, including split segments. Rim recoveries are separate.')}</p>
+                <p>{t('Minimum votes')}: {matchingDiagnostics.minVotes}</p>
+                <dl>
+                  {[1, 2, 3, 4].map((votes) => <div key={votes}>
+                    <dt>{t('Votes: {count}', { count: votes })}</dt>
+                    <dd>{matchingDiagnostics.groups.filter((group) => group.pipelines.length === votes).length}</dd>
+                  </div>)}
+                  <div><dt>{t('Rejected by voting')}</dt><dd>{matchingDiagnostics.groups.filter((group) => group.outcome === 'rejected').length}</dd></div>
+                  <div><dt>{t('Tentative despite low votes')}</dt><dd>{matchingDiagnostics.groups.filter((group) => group.outcome === 'tentative').length}</dd></div>
+                </dl>
+                {matchingDiagnostics.pipelines.map((pipeline) => <section key={pipeline.name}>
+                  <strong>{t(pipeline.name)}</strong>
+                  <dl>
+                    <div><dt>{t('Generated outlines')}</dt><dd>{pipeline.generated}</dd></div>
+                    <div><dt>{t('Voting groups')}</dt><dd>{pipeline.votingGroups}</dd></div>
+                    <div><dt>{t('Rejected: image boundary')}</dt><dd>{pipeline.frameRejected}</dd></div>
+                    <div><dt>{t('Rejected: area')}</dt><dd>{pipeline.areaRejected}</dd></div>
+                    <div><dt>{t('Rejected: geometry or reference overlap')}</dt><dd>{pipeline.geometryRejected}</dd></div>
+                    <div><dt>{t('Rejected: appearance')}</dt><dd>{pipeline.appearanceRejected}</dd></div>
+                    <div><dt>{t('Rejected: aspect ratio')}</dt><dd>{pipeline.shapeRejected}</dd></div>
+                    <div><dt>{t('Rejected: splitting')}</dt><dd>{pipeline.splitRejected}</dd></div>
+                  </dl>
+                </section>)}
+              </details>}
               <div className="detection-export-controls">
                 {detectionMatchSummary}
                 {tentativeRecoveryControl}

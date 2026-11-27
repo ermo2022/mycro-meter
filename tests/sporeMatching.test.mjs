@@ -213,6 +213,7 @@ test('partial valley splitting falls back without duplicating matches or votes',
       })
       assert.equal(result.matches.length, scenario.expected, JSON.stringify({ scenario, result }))
       assert.equal(watershedCalls, scenario.watershedCalls)
+      assert.equal(result.diagnostics.pipelines[0].splitRejected, scenario.complete ? 0 : 1)
       if (scenario.expected) {
         const centers = result.matches.map(match => match.centerX).sort((a, b) => a - b)
         assert.ok(Math.abs(centers[0] - 60.5) < 5 && Math.abs(centers[1] - 106.5) < 5, JSON.stringify(centers))
@@ -243,6 +244,7 @@ test('ensemble votes count distinct pipelines rather than duplicate contours', (
       { counts: [2, 0, 0, 2], minVotes: 2, expected: 1 },
       { counts: [2, 0, 0, 2], minVotes: 3, expected: 0 },
       { counts: [1, 1, 1, 1], minVotes: 4, expected: 1 },
+      { counts: [1, 0, 0, 0], minVotes: 2, expected: 1, relativeContrast: true },
     ]) {
       let pipeline = 0
       const tracked = new Proxy(cv, {
@@ -260,21 +262,136 @@ test('ensemble votes count distinct pipelines rather than duplicate contours', (
       })
       const options = {
         mask: 'adaptive',
-        tuning: { smoothing: 0, sensitivity: 5, sizeTolerance: 20, multiPipeline: true, minVotes: scenario.minVotes },
+        tuning: { smoothing: 0, sensitivity: 5, sizeTolerance: 20, multiPipeline: true, minVotes: scenario.minVotes, relativeContrast: scenario.relativeContrast },
       }
       const result = matchSporePixels(tracked, rgba, reference, referenceBox, 1, undefined, options)
       assert.equal(pipeline, 4)
       assert.equal(result.matches.length, scenario.expected, JSON.stringify({ scenario, result }))
+      const { diagnostics } = result
+      assert.equal(diagnostics.minVotes, scenario.minVotes)
+      assert.deepEqual(diagnostics.pipelines.map(path => path.generated), scenario.counts)
+      assert.deepEqual(diagnostics.pipelines.map(path => path.votingGroups), scenario.counts.map(count => count ? 1 : 0))
+      assert.equal(diagnostics.groups.length, 1)
+      assert.equal(diagnostics.groups[0].pipelines.length, scenario.counts.filter(count => count > 0).length)
+      assert.equal(diagnostics.groups[0].outcome, scenario.relativeContrast ? 'tentative' : scenario.expected ? 'accepted' : 'rejected')
+      if (!scenario.expected) assert.deepEqual(result.rejectedOutlines, [[
+        { x: 40.5, y: 40.5 }, { x: 80.5, y: 40.5 }, { x: 80.5, y: 80.5 }, { x: 40.5, y: 80.5 },
+      ]])
       pipeline = 0
       const events = []
       const traced = matchSporePixels(tracked, rgba, reference, referenceBox, 1, event => events.push(event), options)
       assert.deepEqual(traced, result, JSON.stringify(scenario))
       assert.equal(pipeline, 4)
       assert.equal(events.filter(event => event.stage === 'evaluated').length, scenario.counts.reduce((sum, count) => sum + count, 0))
+      assert.ok(events.every(event => diagnostics.pipelines.some(path => path.name === event.pipeline)))
     }
   } finally {
     rgba.delete()
     contour.delete()
+  }
+})
+
+test('pipeline diagnostics distinguish rejection gates without an observer', () => {
+  const rgba = new cv.Mat(180, 260, cv.CV_8UC4, new cv.Scalar(40, 40, 40, 255))
+  const rectangle = (x, y, width, height) => cv.matFromArray(4, 1, cv.CV_32SC2, [
+    x, y, x + width, y, x + width, y + height, x, y + height,
+  ])
+  const contours = [
+    rectangle(0, 40, 40, 40),
+    rectangle(10, 100, 10, 10),
+    rectangle(100, 40, 80, 20),
+    rectangle(40, 100, 40, 40),
+    rectangle(200, 40, 40, 40),
+    rectangle(40, 40, 40, 40),
+  ]
+  const brightPatch = rgba.roi(new cv.Rect(40, 100, 41, 41))
+  brightPatch.setTo(new cv.Scalar(220, 220, 220, 255))
+  brightPatch.delete()
+  const histogram = new Array(256).fill(0)
+  histogram[40] = 1
+  const reference = { width: 40, height: 40, q: 1, area: 1600, histogram, outline: [], polarity: 'dark' }
+  const referenceBox = { centerX: 220.5, centerY: 60.5, width: 40, height: 40, angle: 0 }
+  const tracked = new Proxy(cv, {
+    get(target, name) {
+      if (name === 'findContours') return (...args) => {
+        if (args[3] === cv.RETR_LIST) {
+          contours.forEach(contour => args[1].push_back(contour))
+          return
+        }
+        return target.findContours(...args)
+      }
+      return target[name]
+    },
+  })
+  try {
+    const result = matchSporePixels(tracked, rgba, reference, referenceBox, 1, undefined, {
+      mask: 'adaptive',
+      tuning: { smoothing: 0, sensitivity: 5, sizeTolerance: 20, multiPipeline: true },
+    })
+    assert.equal(result.matches.length, 1)
+    for (const pipeline of result.diagnostics.pipelines) {
+      assert.deepEqual({ ...pipeline, name: undefined }, {
+        name: undefined, generated: 6, frameRejected: 1, areaRejected: 1,
+        geometryRejected: 1, appearanceRejected: 1, shapeRejected: 1, splitRejected: 0, votingGroups: 1,
+      })
+    }
+  } finally {
+    rgba.delete()
+    contours.forEach(contour => contour.delete())
+  }
+})
+
+test('final boxes obey both reference-side limits, including rotated and downscaled ensemble proposals', () => {
+  const histogram = new Array(256).fill(0)
+  histogram[40] = 1
+  const reference = { width: 80, height: 40, q: 2, area: 3200, histogram, outline: [], polarity: 'dark' }
+  for (const { scale, multiPipeline, rotated } of [
+    { scale: 1, multiPipeline: false, rotated: false },
+    { scale: 0.5, multiPipeline: true, rotated: true },
+  ]) {
+    const rgba = new cv.Mat(300 * scale, 300 * scale, cv.CV_8UC4, new cv.Scalar(40, 40, 40, 255))
+    const referenceBox = { centerX: -100, centerY: -100, width: rotated ? 40 : 80, height: rotated ? 80 : 40, angle: rotated ? 90 : 0 }
+    try {
+      for (const [length, width, expected] of [[160, 80, 1], [162, 80, 0], [160, 82, 0]]) {
+        // A sparse L-shaped contour passes area, Q and appearance despite its large box.
+        const points = [60, 60, 60 + length, 60, 60 + length, 70, 70, 70, 70, 60 + width, 60, 60 + width]
+        const coordinates = []
+        for (let index = 0; index < points.length; index += 2) {
+          coordinates.push(...(rotated ? [300 - points[index + 1], points[index]] : [points[index], points[index + 1]]).map(value => value * scale))
+        }
+        const contour = cv.matFromArray(6, 1, cv.CV_32SC2, coordinates)
+        const tracked = new Proxy(cv, {
+          get(target, name) {
+            if (name === 'findContours') return (...args) => {
+              if (args[3] === cv.RETR_LIST) {
+                args[1].push_back(contour)
+                return
+              }
+              return target.findContours(...args)
+            }
+            return target[name]
+          },
+        })
+        try {
+          const events = []
+          const result = matchSporePixels(tracked, rgba, reference, referenceBox, scale, event => events.push(event), {
+            mask: 'adaptive',
+            tuning: { smoothing: 0, sensitivity: 5, sizeTolerance: 45, multiPipeline, relativeContrast: true },
+          })
+          assert.equal(result.matches.length, expected, JSON.stringify({ scale, length, width, result }))
+          assert.equal(events.filter(event => event.reason === 'referenceDimensions').length, expected ? 0 : multiPipeline ? 4 : 1)
+          if (!expected) {
+            assert.ok(result.rejectedOutlines.length > 0)
+            assert.ok(!events.some(event => event.stage === 'evaluated'))
+            if (multiPipeline) assert.ok(result.diagnostics.pipelines.every(path => path.geometryRejected === 1 && path.votingGroups === 0))
+          }
+        } finally {
+          contour.delete()
+        }
+      }
+    } finally {
+      rgba.delete()
+    }
   }
 })
 
@@ -344,6 +461,53 @@ function histogramForBox(rgba, box, scale = 1) {
   }
 }
 
+test('independent edge proposals survive missing intensity masks and retain source coordinates', () => {
+  const { rgba, rect, reference } = matchingFixture()
+  const reduced = new cv.Mat()
+  let denoisingCalls = 0
+  const thresholds = []
+  const tracked = new Proxy(cv, {
+    get(target, name) {
+      if (name === 'adaptiveThreshold') return (source, destination, maximum, method, polarity, block, offset) => {
+        thresholds.push({ polarity, block, offset })
+        destination.create(source.rows, source.cols, cv.CV_8UC1)
+        destination.setTo(new cv.Scalar(0))
+      }
+      if (name === 'fastNlMeansDenoising') return (...args) => {
+        denoisingCalls += 1
+        return target.fastNlMeansDenoising(...args)
+      }
+      return target[name]
+    },
+  })
+  try {
+    cv.resize(rgba, reduced, new cv.Size(rgba.cols / 2, rgba.rows / 2), 0, 0, cv.INTER_AREA)
+    const options = {
+      mask: 'adaptive',
+      tuning: { smoothing: 0, sensitivity: 5, sizeTolerance: 45, multiPipeline: true, minVotes: 1 },
+    }
+    const events = []
+    matchSporePixels(tracked, reduced, reference, rect, 0.5, event => events.push(event), options)
+    const referenceOutline = events.find(event => event.pipeline === 'Edge outlines' && event.stage === 'generated' && event.box.centerX < 100)
+    assert.ok(referenceOutline)
+    const compatibleReference = { ...reference, histogram: histogramForBox(reduced, referenceOutline.box, 0.5) }
+    denoisingCalls = 0
+    thresholds.length = 0
+    const result = matchSporePixels(tracked, reduced, compatibleReference, rect, 0.5, undefined, options)
+    assert.equal(denoisingCalls, 1)
+    assert.equal(thresholds.length, 3)
+    assert.ok(thresholds[1].block < thresholds[0].block)
+    assert.equal(thresholds[1].offset, thresholds[0].offset - 2)
+    assert.equal(result.matches.length, 1, JSON.stringify(result.diagnostics))
+    assert.ok(Math.abs(result.matches[0].centerX - 180.5) <= 2)
+    assert.ok(Math.abs(result.matches[0].centerY - 70.5) <= 2)
+    assert.deepEqual(result.diagnostics.groups.map(group => group.pipelines), [['Edge outlines']])
+  } finally {
+    rgba.delete()
+    reduced.delete()
+  }
+})
+
 test('single-pipeline matching is the default and skips ensemble filters regardless of vote count', () => {
   const { rgba, rect, reference } = matchingFixture()
   const defaults = module.exports.DEFAULT_MATCHING_SETTINGS
@@ -364,6 +528,7 @@ test('single-pipeline matching is the default and skips ensemble filters regardl
       const options = { ...DEFAULT_CANDIDATE_PREPROCESSING, tuning }
       const result = matchSporePixels(tracked, rgba, reference, rect, 1, undefined, options)
       assert.equal(result.matches.length, 1)
+      assert.equal(result.diagnostics, undefined)
       assert.deepEqual(calls, { thresholds: 1, bilateral: 0, denoising: 0 })
       assert.deepEqual(result, matchSporePixels(cv, rgba, reference, rect, 1, () => {}, options))
     }
@@ -443,6 +608,13 @@ test('smoothing and boundary sliders control Gaussian scale and polarity-aware t
     calls.sigmas.length = 0
     matchSporePixels(tracked, rgba, reference, rect, 1, undefined, { ...options, tuning: { ...options.tuning, smoothing: 0 } })
     assert.ok(!calls.sigmas.includes(reference.height * 0.08))
+    for (const [polarity, expected] of [['dark', [1, -1, 1]], ['bright', [9, 11, 9]]]) {
+      calls.offsets.length = 0
+      matchSporePixels(tracked, rgba, { ...reference, polarity }, rect, 1, undefined, {
+        ...options, tuning: { ...options.tuning, multiPipeline: true },
+      })
+      assert.deepEqual(calls.offsets, expected)
+    }
   } finally {
     rgba.delete()
   }
@@ -545,6 +717,13 @@ test('incomplete-rim recovery retains the measured contour rather than replacing
       ...options, mask: 'adaptive', tuning: { ...options.tuning, recoverIncompleteRims: true },
     })
     assert.equal(adaptive.matches.length, 1, JSON.stringify(adaptive))
+    const smallerGoldenBox = { ...rect, width: rect.width / 3, height: rect.height / 3 }
+    const rejected = []
+    const oversizedRim = matchSporePixels(cv, rgba, compatibleReference, smallerGoldenBox, 1, event => rejected.push(event), {
+      ...options, tuning: { ...options.tuning, recoverIncompleteRims: true },
+    })
+    assert.equal(oversizedRim.matches.length, 0)
+    assert.ok(rejected.some(event => event.reason === 'referenceDimensions'))
   } finally {
     rgba.delete()
   }

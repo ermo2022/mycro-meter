@@ -6,7 +6,25 @@ type OpenCv = typeof import('@techstark/opencv-js')
 type RotatedRect = ReturnType<OpenCv['minAreaRect']>
 
 export type SporeMatch = OrientedBox & { id: string; area: number; q: number; distance: number; source: 'direct' | 'watershed'; outline: GeometryPoint[]; recovery?: 'contrast' | 'rim' }
-export type SporeMatchResult = { matches: SporeMatch[]; candidates: number; directCandidates: number; clusterCandidates: number; rejectedOutlines: GeometryPoint[][] }
+export type PipelineName = 'Gaussian adaptive' | 'Bilateral sensitive' | 'NL-means adaptive' | 'Edge outlines'
+export type PipelineDiagnostics = {
+  name: PipelineName
+  generated: number
+  frameRejected: number
+  areaRejected: number
+  geometryRejected: number
+  appearanceRejected: number
+  shapeRejected: number
+  splitRejected: number
+  votingGroups: number
+}
+export type VoteDiagnostic = {
+  box: OrientedBox
+  pipelines: PipelineName[]
+  outcome: 'accepted' | 'tentative' | 'rejected'
+}
+export type MatchingDiagnostics = { pipelines: PipelineDiagnostics[]; groups: VoteDiagnostic[]; minVotes: number }
+export type SporeMatchResult = { matches: SporeMatch[]; candidates: number; directCandidates: number; clusterCandidates: number; rejectedOutlines: GeometryPoint[][]; diagnostics?: MatchingDiagnostics }
 export type MatchingSettings = { smoothing: number; sensitivity: number; sizeTolerance: number; relativeContrast?: boolean; recoverIncompleteRims?: boolean; multiPipeline?: boolean; minVotes?: number }
 export const DEFAULT_MATCHING_SETTINGS: MatchingSettings = { smoothing: 2, sensitivity: 5, sizeTolerance: 45, relativeContrast: true, recoverIncompleteRims: true, multiPipeline: false, minVotes: 2 }
 export type MatchLimits = { minArea: number; maxArea: number; maxDistance: number; qTolerance: number }
@@ -20,6 +38,7 @@ export type MatchTrace = {
   relativeDistance?: number
   histogramPassed?: boolean
   qPassed?: boolean
+  pipeline?: PipelineName
 }
 export type MatchObserver = (event: MatchTrace, contour: CvMat) => void
 export type CandidatePreprocessing = {
@@ -395,11 +414,10 @@ function fillAndOpenMask(cv: OpenCv, rawMask: CvMat, kernel: CvMat, applyOpen: b
   }
 }
 
-function buildEnsembleMasks(cv: OpenCv, baseGray: CvMat, blurred: CvMat, reference: ReferenceFeatures, scale: number, sensitivity?: number): CvMat[] {
+function buildEnsembleMasks(cv: OpenCv, baseGray: CvMat, blurred: CvMat, edges: CvMat, reference: ReferenceFeatures, scale: number, sensitivity = 5): CvMat[] {
   const polarityFlag = reference.polarity === 'dark' ? cv.THRESH_BINARY_INV : cv.THRESH_BINARY
-  const adaptiveOffset = sensitivity !== undefined
-    ? (reference.polarity === 'dark' ? 10 - sensitivity : sensitivity)
-    : 5
+  const adaptiveOffset = reference.polarity === 'dark' ? 10 - sensitivity : sensitivity
+  const sensitiveOffset = reference.polarity === 'dark' ? adaptiveOffset - 2 : adaptiveOffset + 2
   const maxFillArea = reference.area * scale * scale * OVERSIZE_AREA_RATIO
 
   const bsLarge = Math.max(15, 2 * Math.round(reference.width * scale) + 1)
@@ -408,12 +426,10 @@ function buildEnsembleMasks(cv: OpenCv, baseGray: CvMat, blurred: CvMat, referen
 
   const biSmoothed = new cv.Mat()
   const nlm8 = new cv.Mat()
-  const nlm25 = new cv.Mat()
 
   const raw1 = new cv.Mat()
   const raw2 = new cv.Mat()
   const raw3 = new cv.Mat()
-  const raw4 = new cv.Mat()
 
   let mask1: CvMat | undefined
   let mask2: CvMat | undefined
@@ -425,9 +441,9 @@ function buildEnsembleMasks(cv: OpenCv, baseGray: CvMat, blurred: CvMat, referen
     cv.adaptiveThreshold(blurred, raw1, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, polarityFlag, bsLarge, adaptiveOffset)
     mask1 = fillAndOpenMask(cv, raw1, ellipse3, false, maxFillArea)
 
-    // Path 2: Bilateral (d=9, s=75) + Adaptive (smaller block) + Fill + Opening (3x3 ellipse)
+    // A smaller neighborhood and weaker contrast cutoff complement the primary path.
     cv.bilateralFilter(baseGray, biSmoothed, 9, 75, 75, cv.BORDER_DEFAULT)
-    cv.adaptiveThreshold(biSmoothed, raw2, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, polarityFlag, bsSmall, adaptiveOffset)
+    cv.adaptiveThreshold(biSmoothed, raw2, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, polarityFlag, bsSmall, sensitiveOffset)
     mask2 = fillAndOpenMask(cv, raw2, ellipse3, true, maxFillArea)
 
     // Path 3: NL-Means (h=8) + Adaptive (large block) + Fill
@@ -435,10 +451,8 @@ function buildEnsembleMasks(cv: OpenCv, baseGray: CvMat, blurred: CvMat, referen
     cv.adaptiveThreshold(nlm8, raw3, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, polarityFlag, bsLarge, adaptiveOffset)
     mask3 = fillAndOpenMask(cv, raw3, ellipse3, false, maxFillArea)
 
-    // Path 4: NL-Means (h=25) + Adaptive (large block) + Fill + Opening (3x3 ellipse)
-    cv.fastNlMeansDenoising(baseGray, nlm25, 25.0, 7, 21)
-    cv.adaptiveThreshold(nlm25, raw4, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, polarityFlag, bsLarge, adaptiveOffset)
-    mask4 = fillAndOpenMask(cv, raw4, ellipse3, true, maxFillArea)
+    // Polarity-independent boundaries can survive when intensity masks merge or fragment.
+    mask4 = fillAndOpenMask(cv, edges, ellipse3, false, maxFillArea)
 
     return [mask1, mask2, mask3, mask4]
   } catch (error) {
@@ -451,16 +465,16 @@ function buildEnsembleMasks(cv: OpenCv, baseGray: CvMat, blurred: CvMat, referen
     ellipse3.delete()
     biSmoothed.delete()
     nlm8.delete()
-    nlm25.delete()
     raw1.delete()
     raw2.delete()
     raw3.delete()
-    raw4.delete()
   }
 }
 
 export function matchSporePixels(cv: OpenCv, source: CvMat, reference: ReferenceFeatures, referenceBox: OrientedBox, scale = 1, observe?: MatchObserver, preprocessing: CandidatePreprocessing = {}): SporeMatchResult {
   const referenceArea = reference.area * scale * scale
+  const maximumLongSide = 2 * Math.max(referenceBox.width, referenceBox.height) * scale
+  const maximumShortSide = 2 * Math.min(referenceBox.width, referenceBox.height) * scale
   const maxFillArea = referenceArea * OVERSIZE_AREA_RATIO
   const tuning = preprocessing.tuning
   const relativeReference = tuning?.relativeContrast ? normalizeContrastHistogram(reference.histogram) : undefined
@@ -469,6 +483,15 @@ export function matchSporePixels(cv: OpenCv, source: CvMat, reference: Reference
   const blockSize = Math.max(11, 2 * Math.round(reference.width * scale) + 1)
   const useEnsemble = preprocessing.mask === 'adaptive' && tuning?.multiPipeline === true
   const minVotes = useEnsemble ? Math.max(1, Math.min(4, tuning?.minVotes ?? 2)) : 1
+  const diagnostics: MatchingDiagnostics | undefined = useEnsemble ? {
+    minVotes,
+    pipelines: (['Gaussian adaptive', 'Bilateral sensitive', 'NL-means adaptive', 'Edge outlines'] as const).map((name) => ({
+      name, generated: 0, frameRejected: 0, areaRejected: 0, geometryRejected: 0,
+      appearanceRejected: 0, shapeRejected: 0, splitRejected: 0, votingGroups: 0,
+    })),
+    groups: [],
+  } : undefined
+  let activePipeline: PipelineDiagnostics | undefined
 
   const gray = new cv.Mat()
   const blurred = new cv.Mat()
@@ -498,12 +521,24 @@ export function matchSporePixels(cv: OpenCv, source: CvMat, reference: Reference
   }
 
   const trace = (contour: CvMat, stage: MatchTrace['stage'], kind: SporeMatch['source'], details: Partial<MatchTrace> = {}) => {
+    if (activePipeline) {
+      if (stage === 'generated') activePipeline.generated += 1
+      if (stage === 'rejected') {
+        if (details.reason === 'frame') activePipeline.frameRejected += 1
+        else if (details.reason?.startsWith('area')) activePipeline.areaRejected += 1
+        else if (details.reason === 'histogram') activePipeline.appearanceRejected += 1
+        else if (details.reason === 'aspectRatio') activePipeline.shapeRejected += 1
+        else if (details.reason === 'zeroHeight' || details.reason === 'referenceOverlap' || details.reason === 'referenceDimensions') activePipeline.geometryRejected += 1
+        else activePipeline.splitRejected += 1
+      }
+    }
     if (!observe) return
     const box = rotatedRectBox(cv, cv.minAreaRect(contour))
     observe({
       stage, source: kind,
       box: { ...box, centerX: box.centerX / scale, centerY: box.centerY / scale, width: box.width / scale, height: box.height / scale },
       areaRatio: cv.contourArea(contour) / referenceArea,
+      ...(activePipeline ? { pipeline: activePipeline.name } : {}),
       ...details,
     }, contour)
   }
@@ -512,6 +547,11 @@ export function matchSporePixels(cv: OpenCv, source: CvMat, reference: Reference
     const box = rotatedRectBox(cv, cv.minAreaRect(contour))
     if (box.height <= 0 || overlapsReference(box, referenceBox, scale)) {
       trace(contour, 'rejected', kind, { reason: box.height <= 0 ? 'zeroHeight' : 'referenceOverlap' })
+      return false
+    }
+    if (box.width > maximumLongSide || box.height > maximumShortSide) {
+      trace(contour, 'rejected', kind, { reason: 'referenceDimensions' })
+      rejectOutline(contour)
       return false
     }
     const sourceBox = { ...box, centerX: box.centerX / scale, centerY: box.centerY / scale, width: box.width / scale, height: box.height / scale }
@@ -536,6 +576,7 @@ export function matchSporePixels(cv: OpenCv, source: CvMat, reference: Reference
       qPassed: Math.abs(q - reference.q) <= reference.q * limits.qTolerance,
     })
     if (!histogramPassed || Math.abs(q - reference.q) > reference.q * limits.qTolerance) {
+      trace(contour, 'rejected', kind, { reason: !histogramPassed ? 'histogram' : 'aspectRatio' })
       rejectOutline(contour)
       return false
     }
@@ -593,7 +634,7 @@ export function matchSporePixels(cv: OpenCv, source: CvMat, reference: Reference
     cv.Canny(blurred, edges, otsu * 0.5, otsu)
 
     if (useEnsemble) {
-      pipelineMasks = buildEnsembleMasks(cv, baseGray, blurred, reference, scale, tuning?.sensitivity)
+      pipelineMasks = buildEnsembleMasks(cv, baseGray, blurred, edges, reference, scale, tuning?.sensitivity)
     } else {
       const singleMask = new cv.Mat()
       const adaptiveOffset = tuning ? (reference.polarity === 'dark' ? 10 - tuning.sensitivity : tuning.sensitivity) : 5
@@ -609,6 +650,7 @@ export function matchSporePixels(cv: OpenCv, source: CvMat, reference: Reference
     const maxNeckWidth = Math.max(12, reference.height * scale * 0.85)
 
     for (let pathIdx = 0; pathIdx < pipelineMasks.length; pathIdx += 1) {
+      activePipeline = diagnostics?.pipelines[pathIdx]
       const pathMask = pipelineMasks[pathIdx]
       const pathResults: SporeMatch[] = []
       const filled = new cv.Mat(source.rows, source.cols, cv.CV_8UC1, new cv.Scalar(0))
@@ -734,6 +776,7 @@ export function matchSporePixels(cv: OpenCv, source: CvMat, reference: Reference
           }
         }
 
+        activePipeline = undefined
         if (tuning?.recoverIncompleteRims && pathIdx === 0) {
           for (let index = 0; index < blobContours.size(); index += 1) {
             const contour = blobContours.get(index)
@@ -787,17 +830,30 @@ export function matchSporePixels(cv: OpenCv, source: CvMat, reference: Reference
 
     const rimRecoveries = matches.splice(0, matches.length)
     for (const group of voteGroups) {
-      if (group.pipelines.size >= minVotes) {
+      const outcome = group.pipelines.size >= minVotes ? 'accepted'
+        : useEnsemble && tuning?.relativeContrast && group.representative.distance < DIRECT_LIMITS.maxDistance * 0.65 ? 'tentative' : 'rejected'
+      if (diagnostics) {
+        const { centerX, centerY, width, height, angle } = group.representative
+        diagnostics.groups.push({
+          box: { centerX, centerY, width, height, angle },
+          pipelines: [...group.pipelines].map((index) => diagnostics.pipelines[index].name),
+          outcome,
+        })
+        for (const index of group.pipelines) diagnostics.pipelines[index].votingGroups += 1
+      }
+      if (outcome === 'accepted') {
         matches.push({
           ...group.representative,
           id: `match-${matches.length + 1}`,
         })
-      } else if (useEnsemble && tuning?.relativeContrast && group.representative.distance < DIRECT_LIMITS.maxDistance * 0.65) {
+      } else if (outcome === 'tentative') {
         matches.push({
           ...group.representative,
           id: `match-${matches.length + 1}`,
           recovery: 'contrast',
         })
+      } else if (useEnsemble && rejectedOutlines.length < 500) {
+        rejectedOutlines.push(group.representative.outline)
       }
     }
 
@@ -839,5 +895,5 @@ export function matchSporePixels(cv: OpenCv, source: CvMat, reference: Reference
     kernel.delete()
   }
 
-  return { matches, candidates, directCandidates, clusterCandidates, rejectedOutlines }
+  return { matches, candidates, directCandidates, clusterCandidates, rejectedOutlines, ...(diagnostics ? { diagnostics } : {}) }
 }
