@@ -1,5 +1,6 @@
 import localforage from 'localforage'
 import { imageRecordCsv, measurementSetCsv, units, validateImageMeasurementData, type ImageMeasurementData, type MeasurementSetImage, type Unit } from './measurementCsv'
+import { measurementSetOverview } from './measurementSetOverview'
 
 export type StoredImageRecord = {
   id: string
@@ -251,7 +252,13 @@ export async function exportProjectBundle(records: StoredImageRecord[], set?: St
     zip.file(`${path}/image.png`, await record.imageBlob.arrayBuffer())
   }
   if (set) {
-    zip.file('measurements.csv', measurementSetCsv(records.map((record) => ({ ...record.metadata, id: record.id })) as MeasurementSetImage[], set.unit))
+    const images: MeasurementSetImage[] = records.map((record) => {
+      const { calibration } = record.metadata
+      if (!calibration) throw new Error('Set images require calibration')
+      return { ...record.metadata, id: record.id, calibration }
+    })
+    zip.file('measurements.csv', measurementSetCsv(images, set.unit))
+    zip.file('overview.txt', measurementSetOverview(set.name, images, set.unit))
     for (const [index, attachment] of attachments.entries()) {
       zip.file(attachmentEntries[index].path, await attachment.blob.arrayBuffer())
     }

@@ -244,13 +244,69 @@ test('image record and set ZIP round-trips retain geometry, calibration, PNG and
     assert.equal(manifest.kind, isSet ? 'set' : 'image')
     assert.equal(zip.files['items/item_001/image.png']._data.compressedSize, zip.files['items/item_001/image.png']._data.uncompressedSize)
     assert.ok(zip.file('items/item_001/measurements.csv'))
-    if (isSet) assert.ok(zip.file('measurements.csv'))
+    if (isSet) {
+      assert.ok(zip.file('measurements.csv'))
+      assert.ok(zip.file('overview.txt'))
+    } else {
+      assert.equal(zip.file('overview.txt'), null)
+    }
     const result = await storage.importProjectBundle(blob)
     assert.deepEqual(result.imageRecords[0].metadata, metadata)
     assert.notEqual(result.imageRecords[0].id, record.id)
     assert.deepEqual(new Uint8Array(await result.imageRecords[0].imageBlob.arrayBuffer()), header)
     assert.equal(result.set?.name, isSet ? 'Collection' : undefined)
   }
+})
+
+test('set ZIP overview pools boxes in the set unit and includes every format per image', async () => {
+  const box = (id, width, height) => ({
+    ...metadata.measurements[0], id, rect: { ...metadata.measurements[0].rect, width, height },
+  })
+  const distance = { id: 3, kind: 'distance', name: 'D1', start: { x: 10, y: 10 }, end: { x: 30, y: 10 }, pixels: 20 }
+  const records = [
+    storage.createImageRecord('first', image, {
+      ...metadata, imageName: 'same.tiff', measurements: [box(1, 10, 20), box(2, 40, 10), distance],
+    }),
+    storage.createImageRecord('second', image, {
+      ...metadata, imageName: 'same.tiff', calibration: { pixelsPerUnit: 0.008, unit: 'µm' },
+      measurements: [box(1, 80, 20)],
+    }),
+    storage.createImageRecord('distance-only', image, { ...metadata, measurements: [distance] }),
+    storage.createImageRecord('empty', image, { ...metadata, measurements: [] }),
+  ]
+  const snapshot = records.map((record) => structuredClone(record.metadata))
+  const blob = await storage.exportProjectBundle(records, { name: 'Collection µm', unit: 'µm' })
+  const zip = await JSZip.loadAsync(await blob.arrayBuffer())
+  const overview = await zip.file('overview.txt').async('string')
+  assert.ok(overview.startsWith('Mycrometer - Mycological overview\nSet: "Collection µm"\nImages: 4\nUnit: µm'))
+  const [total, first, second, distanceOnly, empty] = overview.slice(overview.indexOf('TOTAL SET')).split(/\nIMAGE \d+: /)
+  assert.match(total, /Measurements: 5; boxes \(N\): 3; distances: 2/)
+  assert.ok(total.includes('Full: (5000) 6000–10000 × 2500–2500 µm, Q = (2) 2.4–4; N = 3, Me = 10000 × 2500 µm; Qe = 4'))
+  assert.ok(total.includes('Full: (5000) 5500–10000 × 2500–2500 µm, Q = (2) 2.2–4; N = 3'))
+  assert.ok(total.includes('Full: (8333.33 ± 2886.75) [5000–10000] × (2500 ± 0) µm, Q = (3.33 ± 1.15) [2–4]; N = 3'))
+  assert.ok(total.includes('Simplified: (8333.33 ± 5773.5) × (2500 ± 0) µm, Q = (3.33 ± 2.31); Me = 10000 × 2500 µm; Qe = 4'))
+  for (const section of [total, first, second]) {
+    for (const method of ['10-90 percentiles', '5-95 percentiles', 'Mean +/- 1 SD', 'Mean +/- 2 SD']) {
+      assert.ok(section.includes(`\n${method}\nFull: `))
+    }
+    assert.equal((section.match(/^Full: /gm) ?? []).length, 4)
+    assert.equal((section.match(/^Simplified: /gm) ?? []).length, 4)
+    for (const line of section.split('\n').filter((line) => line.startsWith('Simplified: '))) {
+      assert.doesNotMatch(line, /N = |\[/)
+    }
+  }
+  assert.match(first, /^"same.tiff"\nImage ID: "first"\nMeasurements: 3; boxes \(N\): 2; distances: 1/)
+  assert.ok(first.includes('Me = 7500 × 2500 µm; Qe = 3'))
+  assert.match(second, /^"same.tiff"\nImage ID: "second"/)
+  assert.ok(second.includes('Full: 10000 (SD n/a) × 2500 (SD n/a) µm, Q = 4 (SD n/a); N = 1'))
+  for (const section of [distanceOnly, empty]) {
+    assert.match(section, /No box measurements; mycological statistics are not available\./)
+    assert.doesNotMatch(section, /Full:|NaN|Infinity/)
+  }
+  assert.match(distanceOnly, /Measurements: 1; boxes \(N\): 0; distances: 1/)
+  assert.match(empty, /Measurements: 0; boxes \(N\): 0; distances: 0/)
+  assert.deepEqual(records.map((record) => record.metadata), snapshot)
+  assert.deepEqual((await storage.importProjectBundle(blob)).imageRecords.map((record) => record.metadata), snapshot)
 })
 
 test('set attachments persist and round-trip with their filenames and bytes, without affecting measurements', async () => {

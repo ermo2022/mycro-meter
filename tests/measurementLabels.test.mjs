@@ -180,25 +180,17 @@ test('calibration presets keep save visible and use selected or new preset IDs',
   assert.ok(!css.includes('grid-template-columns: minmax(180px, 2fr)'))
 })
 
-test('scale controls remain open when uncalibrated and collapse after calibration or preset selection', () => {
+test('scale controls are managed by the panel and collapse after calibration or preset selection', () => {
   const functions = new Map()
-  let hidden
   function visit(node) {
     if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && ['saveCalibration', 'applyCalibrationPreset'].includes(node.name.text)) {
       functions.set(node.name.text, node.initializer.getText(source))
     }
-    if (ts.isJsxAttribute(node) && node.name.getText(source) === 'hidden' && node.parent.properties.some(attribute =>
-      ts.isJsxAttribute(attribute) && attribute.name.getText(source) === 'id' && attribute.initializer?.text === 'image-scale-settings')) {
-      hidden = node.initializer.expression.getText(source)
-    }
     ts.forEachChild(node, visit)
   }
   visit(source)
-  assert.ok(hidden)
-  const isHidden = new Function('calibration', 'scaleExpanded', `return ${hidden}`)
-  assert.equal(isHidden(null, false), false)
-  assert.equal(isHidden({}, false), true)
-  assert.equal(isHidden({}, true), false)
+  assert.match(source.getText(source), /data-desktop-panel=\{desktopPanel \?\? ''\}/)
+  assert.match(source.getText(source), /aria-controls="image-scale-section"/)
 
   const noop = () => {}
   let collapsed = 0
