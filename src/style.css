@@ -557,7 +557,7 @@ kbd { min-width: 15px; padding: 1px 3px; color: #59695b; border: 1px solid #b2c2
   .topbar-actions .language-picker select { min-height: 40px; font-size: 12px; }
   .workspace, .workspace.is-cropping { grid-template-columns: minmax(0, 1fr); grid-template-rows: 48px minmax(0, 1fr); }
   .canvas-wrap { min-height: 0; }
-  .calibration-popover { bottom: calc(64px + env(safe-area-inset-bottom)); }
+  .calibration-popover { z-index: 9; bottom: calc(72px + env(safe-area-inset-bottom)); }
   .measure-panel { position: fixed; z-index: 7; right: 0; bottom: calc(56px + env(safe-area-inset-bottom)); left: 0; display: block; min-height: 0; max-height: min(55dvh, 500px); overflow-y: auto; border: 1px solid var(--line); border-radius: 12px 12px 0 0; box-shadow: 0 -5px 24px #10252233; }
   .measure-panel[data-mobile-panel=""] { display: none; }
   .measure-panel [data-mobile-group] { display: none; }
