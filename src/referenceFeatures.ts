@@ -15,10 +15,51 @@ export type ReferenceFeatures = {
   histogram: number[]
   /** Spore outline in source-image pixel coordinates. */
   outline: GeometryPoint[]
+  /** All reviewed spore outlines used to build a learned reference. */
+  sampleOutlines?: GeometryPoint[][]
   polarity: SporePolarity
 }
 
 export type PatchFeatures = { histogram: number[]; area: number; outline: GeometryPoint[]; polarity: SporePolarity }
+export const LEARNED_REFERENCE_MINIMUM = 1
+
+function median(values: number[]) {
+  const sorted = [...values].sort((first, second) => first - second)
+  const middle = Math.floor(sorted.length / 2)
+  return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2
+}
+
+export function learnReferenceFeatures(samples: readonly ReferenceFeatures[]): ReferenceFeatures {
+  if (!samples.length) throw new Error('At least one spore is required for a learned reference')
+  const darkCount = samples.filter((sample) => sample.polarity === 'dark').length
+  const polarity: SporePolarity = darkCount * 2 >= samples.length ? 'dark' : 'bright'
+  const appearanceSamples = samples.filter((sample) => sample.polarity === polarity)
+  const histogram = new Array<number>(256).fill(0)
+  for (const sample of appearanceSamples) {
+    for (let bin = 0; bin < histogram.length; bin += 1) histogram[bin] += sample.histogram[bin] ?? 0
+  }
+  const total = histogram.reduce((sum, value) => sum + value, 0)
+  for (let bin = 0; bin < histogram.length; bin += 1) histogram[bin] /= total || 1
+  const width = median(samples.map((sample) => sample.width))
+  const height = median(samples.map((sample) => sample.height))
+  const q = width / height
+  const area = median(samples.map((sample) => sample.area))
+  const representative = samples.reduce((closest, sample) =>
+    Math.abs(Math.log(sample.width / width)) + Math.abs(Math.log(sample.height / height))
+      < Math.abs(Math.log(closest.width / width)) + Math.abs(Math.log(closest.height / height))
+      ? sample
+      : closest)
+  return {
+    width,
+    height,
+    q,
+    area,
+    histogram,
+    outline: representative.outline,
+    sampleOutlines: samples.map((sample) => sample.outline),
+    polarity,
+  }
+}
 
 /** Samples an upright patch of `rect` (continuous pixel coordinates) from a single-channel image. */
 export function extractPatch(cv: OpenCv, gray: CvMat, rect: OrientedBox): CvMat {

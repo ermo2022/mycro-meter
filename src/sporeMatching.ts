@@ -45,6 +45,7 @@ export type CandidatePreprocessing = {
   mask?: 'combined' | 'edges' | 'adaptive'
   correctIllumination?: boolean
   tuning?: MatchingSettings
+  referenceBoxes?: OrientedBox[]
 }
 export const DEFAULT_CANDIDATE_PREPROCESSING: CandidatePreprocessing = { mask: 'adaptive', correctIllumination: true }
 
@@ -540,6 +541,8 @@ export function matchSporePixels(cv: OpenCv, source: CvMat, reference: Reference
   const matches: SporeMatch[] = []
   const rejectedOutlines: GeometryPoint[][] = []
   const pipelineMatches: SporeMatch[][] = []
+  const overlapsKnownSpore = (box: OrientedBox) => overlapsReference(box, referenceBox, scale)
+    || preprocessing.referenceBoxes?.some((knownBox) => overlapsReference(box, knownBox, scale)) === true
   let candidates = 0
   let directCandidates = 0
   let clusterCandidates = 0
@@ -582,7 +585,7 @@ export function matchSporePixels(cv: OpenCv, source: CvMat, reference: Reference
 
   const evaluateInto = (targetList: SporeMatch[], contour: CvMat, limits: MatchLimits, kind: SporeMatch['source'], recovery?: SporeMatch['recovery']) => {
     const box = rotatedRectBox(cv, cv.minAreaRect(contour))
-    if (box.height <= 0 || overlapsReference(box, referenceBox, scale)) {
+    if (box.height <= 0 || overlapsKnownSpore(box)) {
       trace(contour, 'rejected', kind, { reason: box.height <= 0 ? 'zeroHeight' : 'referenceOverlap' })
       return false
     }
@@ -646,7 +649,7 @@ export function matchSporePixels(cv: OpenCv, source: CvMat, reference: Reference
     if (bounds.x <= 0 || bounds.y <= 0 || bounds.x + bounds.width >= source.cols || bounds.y + bounds.height >= source.rows) return false
     const box = rotatedRectBox(cv, cv.minAreaRect(contour))
     const q = box.width / box.height
-    if (!Number.isFinite(q) || Math.abs(q - reference.q) > reference.q * directLimits.qTolerance || overlapsReference(box, referenceBox, scale)) return false
+    if (!Number.isFinite(q) || Math.abs(q - reference.q) > reference.q * directLimits.qTolerance || overlapsKnownSpore(box)) return false
     const hull = new cv.Mat()
     try {
       cv.convexHull(contour, hull)

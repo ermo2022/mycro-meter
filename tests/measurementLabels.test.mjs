@@ -4,6 +4,13 @@ import test from 'node:test'
 import ts from 'typescript'
 
 const source = ts.createSourceFile('App.tsx', readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
+const referenceSource = readFileSync(new URL('../src/referenceFeatures.ts', import.meta.url), 'utf8')
+const referenceModule = { exports: {} }
+const compiledReference = ts.transpileModule(referenceSource, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+}).outputText
+new Function('require', 'module', 'exports', compiledReference)(() => ({}), referenceModule, referenceModule.exports)
+const { LEARNED_REFERENCE_MINIMUM } = referenceModule.exports
 const helper = source.statements.find(statement => ts.isFunctionDeclaration(statement) && statement.name?.text === 'formatBoxDimensionsText')
 assert.ok(helper)
 const definition = [
@@ -248,6 +255,84 @@ test('auto-detect precedes the detection settings and preview in visual and keyb
   assert.match(children[0].openingElement.getText(source), /auto-detect-button/)
   assert.match(children[1].getText(source), /detection-settings-title/)
   assert.match(children[1].getText(source), /detection-preview-open/)
+})
+
+test('auto-detect uses a single measured box but still asks for a manual reference without one', () => {
+  let start
+  function visit(node) {
+    if (ts.isVariableDeclaration(node) && node.name.getText(source) === 'startAutoDetect') start = node.initializer
+    ts.forEachChild(node, visit)
+  }
+  visit(source)
+  assert.ok(start)
+  const { outputText } = ts.transpileModule(`const start = ${start.getText(source)}`, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 },
+  })
+  const rect = { centerX: 30, centerY: 40, width: 20, height: 10, angle: 0 }
+  for (const [measurements, learnedExpected] of [
+    [[], false],
+    [[{ kind: 'distance' }], false],
+    [[{ kind: 'box', rect }], true],
+  ]) {
+    let reference = null
+    let selecting = false
+    const deps = {
+      calibration: {}, detecting: false, matchingBusy: false, measurements, LEARNED_REFERENCE_MINIMUM,
+      resetAutoDetect() {}, setMobilePanel() {}, setTool() {}, setCalibrationDraft() {}, setStatus() {},
+      learnedReferenceBoxes: boxes => ({ rect: boxes[0], sampleRects: boxes, knownRects: boxes }),
+      setSporeReference: value => { reference = value },
+      setSelectingReference: value => { selecting = value },
+    }
+    new Function(...Object.keys(deps), `${outputText}; return start`)(...Object.values(deps))()
+    assert.equal(selecting, !learnedExpected)
+    if (learnedExpected) {
+      assert.equal(reference.source, 'learned')
+      assert.deepEqual(reference.sampleRects, [rect])
+      assert.deepEqual(reference.knownRects, [rect])
+    } else assert.equal(reference, null)
+  }
+})
+
+test('multi-pipeline controls share settings and the mobile control is in the More menu', () => {
+  const controls = new Map()
+  function visit(node) {
+    if (ts.isJsxElement(node) && node.openingElement.tagName.getText(source) === 'label') {
+      const className = node.openingElement.attributes.properties.find(attribute =>
+        ts.isJsxAttribute(attribute) && attribute.name.getText(source) === 'className')
+      const value = className?.initializer?.text ?? ''
+      for (const name of ['learned-multi-pipeline-control', 'mobile-menu-multi-pipeline-control']) {
+        if (value.split(' ').includes(name)) controls.set(name, node)
+      }
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(source)
+  for (const [name, control] of controls) {
+    const condition = control.parent.left.getText(source)
+    const visible = new Function('boxMeasurements', 'LEARNED_REFERENCE_MINIMUM', 'selectingReference', 'calibration', `return Boolean(${condition})`)
+    for (const count of [0, 1, 4]) {
+      assert.equal(visible(Array(count), LEARNED_REFERENCE_MINIMUM, false, {}), name === 'mobile-menu-multi-pipeline-control' || count >= 1, `${name}: ${count} boxes`)
+    }
+    if (name === 'mobile-menu-multi-pipeline-control') {
+      assert.equal(visible([], LEARNED_REFERENCE_MINIMUM, false, null), false)
+      let ancestor = control.parent
+      while (ancestor && !(ts.isJsxElement(ancestor) && ancestor.openingElement.tagName.getText(source) === 'div' &&
+        ancestor.openingElement.attributes.properties.some(attribute => ts.isJsxAttribute(attribute) && attribute.name.getText(source) === 'id' && attribute.initializer?.text === 'topbar-actions'))) ancestor = ancestor.parent
+      assert.ok(ancestor, 'mobile toggle belongs to the More menu')
+    }
+    const input = control.children.find(ts.isJsxSelfClosingElement)
+    const checked = input.attributes.properties.find(attribute => attribute.name?.getText(source) === 'checked')
+    const onChange = input.attributes.properties.find(attribute => attribute.name?.getText(source) === 'onChange')
+    assert.equal(checked.initializer.expression.getText(source), '!!matchingSettings.multiPipeline')
+    const { outputText } = ts.transpileModule(`const change = ${onChange.initializer.expression.getText(source)}`, {
+      compilerOptions: { target: ts.ScriptTarget.ES2022 },
+    })
+    let settings = { multiPipeline: false, smoothing: 3 }
+    const change = new Function('setMatchingSettings', `${outputText}; return change`)(update => { settings = update(settings) })
+    change({ target: { checked: true } })
+    assert.deepEqual(settings, { multiPipeline: true, smoothing: 3 })
+  }
+  assert.equal(controls.size, 2)
 })
 
 test('box editor deletion removes only the saved measurement and is unavailable for drafts or references', () => {

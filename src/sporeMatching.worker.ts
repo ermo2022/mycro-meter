@@ -10,13 +10,14 @@ type WorkerRequest = {
   image: ImageBitmap
   reference: ReferenceFeatures
   referenceBox: OrientedBox
+  referenceBoxes?: OrientedBox[]
   tuning: MatchingSettings
 }
 
 declare const self: DedicatedWorkerGlobalScope & { cv: OpenCv | Promise<OpenCv> }
 
 self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
-  const { image, reference, referenceBox, tuning } = event.data
+  const { image, reference, referenceBox, referenceBoxes, tuning } = event.data
   let cv: OpenCv
   try {
     cv = await self.cv
@@ -31,6 +32,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       const result = matchSporePixels(cv, source, reference, referenceBox, scale, undefined, {
         ...DEFAULT_CANDIDATE_PREPROCESSING,
         tuning,
+        referenceBoxes,
       })
       self.postMessage({ result })
     } finally {

@@ -7,7 +7,7 @@ import { ImageProcessingPanel, ProjectLibrary, SetAttachments, SummarySettingsDi
 import { formatDeciles, formatMycologicalSummary, formatSummary, summarize, type SummaryMethod, type SummarySettings } from './mycologicalSummary'
 import { DetectionReviewDialog, type DetectionReviewItem } from './DetectionReviewDialog'
 import { createDetectionPreview, detectCircularImage, detectClickedObject, loadOpenCv, type DetectionPreview, type DetectionRegion, type NoiseFilter } from './objectDetection'
-import { extractReferenceFeatures, type ReferenceFeatures } from './referenceFeatures'
+import { extractReferenceFeatures, LEARNED_REFERENCE_MINIMUM, learnReferenceFeatures, type ReferenceFeatures } from './referenceFeatures'
 import { boxIntersectionOverUnion, DEFAULT_MATCHING_SETTINGS, type MatchingSettings, type SporeMatchResult } from './sporeMatching'
 import matchingWorkerUrl from './sporeMatching.worker.ts?worker&url'
 import openCvUrl from '../vendor/opencv.js?url'
@@ -16,6 +16,14 @@ import { detectionsToMeasurements, imageRecordCsv, MAX_IMAGE_RECORD_CSV_BYTES, M
 
 type BoxRectangle = OrientedBox
 type BoxEditorState = { objectId: string; measurementId: number | null; rect: BoxRectangle; nearby?: boolean }
+type SporeReferenceState = {
+  rect: BoxRectangle
+  source: 'manual' | 'learned'
+  features: ReferenceFeatures | null
+  matches: SporeMatchResult | null
+  sampleRects?: BoxRectangle[]
+  knownRects?: BoxRectangle[]
+}
 type EditorTransform = { cropX: number; cropY: number; cropWidth: number; cropHeight: number; scale: number; offsetX: number; offsetY: number }
 type EditorDrag = { handle: BoxHandle; rect: BoxRectangle; start: Point; offset: Point }
 type CalibrationDraft = { start: Point; end: Point }
@@ -204,6 +212,28 @@ function boxFromRegion(region: DetectionRegion): BoxRectangle {
   })
 }
 
+function medianNumber(values: number[]) {
+  const sorted = [...values].sort((first, second) => first - second)
+  const middle = Math.floor(sorted.length / 2)
+  return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2
+}
+
+function learnedReferenceBoxes(boxes: readonly BoxRectangle[], maximumSamples = 12) {
+  const normalized = boxes.map(longAxisFirst)
+  const width = medianNumber(normalized.map((box) => box.width))
+  const height = medianNumber(normalized.map((box) => box.height))
+  const ranked = [...normalized].sort((first, second) => {
+    const score = (box: BoxRectangle) =>
+      Math.abs(Math.log(box.width / width)) + Math.abs(Math.log(box.height / height))
+    return score(first) - score(second)
+  })
+  return {
+    knownRects: normalized,
+    sampleRects: ranked.slice(0, maximumSamples),
+    rect: { ...ranked[0], width, height },
+  }
+}
+
 function App() {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const imageRef = useRef<HTMLImageElement | null>(null)
@@ -318,7 +348,7 @@ function App() {
   const [previewOpen, setPreviewOpen] = useState(false)
   const [detecting, setDetecting] = useState(false)
   const [selectingReference, setSelectingReference] = useState(false)
-  const [sporeReference, setSporeReference] = useState<{ rect: BoxRectangle; features: ReferenceFeatures | null; matches: SporeMatchResult | null } | null>(null)
+  const [sporeReference, setSporeReference] = useState<SporeReferenceState | null>(null)
   const [matchingSettings, setMatchingSettings] = useState<MatchingSettings>(DEFAULT_MATCHING_SETTINGS)
   const [matchingBusy, setMatchingBusy] = useState(false)
   const [showRejectedOutlines, setShowRejectedOutlines] = useState(false)
@@ -338,12 +368,14 @@ function App() {
     values,
   )
   const referenceRect = sporeReference?.rect
+  const referenceSamples = sporeReference?.sampleRects
+  const knownReferenceRects = sporeReference?.knownRects
   const matchingDiagnostics = sporeReference?.matches?.diagnostics
   const tentativeMatchCount = sporeReference?.matches?.matches.filter((match) => match.recovery).length ?? 0
   const directSplitMatchCount = (sporeReference?.matches?.matches.length ?? 0) - tentativeMatchCount
   const exportableDetections: DetectionReviewItem[] = sporeReference?.matches
     ? [
-        { ...sporeReference.rect, id: 'reference-spore' },
+        ...(sporeReference.source !== 'learned' ? [{ ...sporeReference.rect, id: 'reference-spore' }] : []),
         ...sporeReference.matches.matches.filter((match) => includeTentativeMeasurements || !match.recovery),
       ]
     : []
@@ -356,12 +388,14 @@ function App() {
     const token = ++referenceTokenRef.current
     const isCurrent = () => referenceTokenRef.current === token && imageRef.current === image
     setMatchingBusy(true)
-    setSporeReference({ rect: referenceRect, features: null, matches: null })
+    setSporeReference((current) => current ? { ...current, features: null, matches: null } : null)
     const timer = window.setTimeout(() => {
       void (async () => {
-        const features = await extractReferenceFeatures(image, referenceRect, matchingSettings.smoothing, matchingSettings.sensitivity)
+        const samples = await Promise.all((referenceSamples ?? [referenceRect]).map((rect) =>
+          extractReferenceFeatures(image, rect, matchingSettings.smoothing, matchingSettings.sensitivity)))
         if (!isCurrent()) return
-        setSporeReference({ rect: referenceRect, features, matches: null })
+        const features = referenceSamples ? learnReferenceFeatures(samples) : samples[0]
+        setSporeReference((current) => current ? { ...current, features, matches: null } : null)
         setStatus('Searching the image for matching spores…')
         const bitmap = await createImageBitmap(image)
         if (!isCurrent()) {
@@ -404,7 +438,13 @@ function App() {
             worker.postMessage({
               openCvUrl: new URL(openCvUrl, window.location.href).href,
               entryUrl: new URL(matchingWorkerUrl, window.location.href).href,
-              request: { image: bitmap, reference: features, referenceBox: referenceRect, tuning: matchingSettings },
+              request: {
+                image: bitmap,
+                reference: features,
+                referenceBox: referenceRect,
+                referenceBoxes: knownReferenceRects,
+                tuning: matchingSettings,
+              },
             }, [bitmap])
           } catch (error) {
             finish()
@@ -413,7 +453,7 @@ function App() {
           }
         })
         if (!isCurrent()) return
-        setSporeReference({ rect: referenceRect, features, matches })
+        setSporeReference((current) => current ? { ...current, features, matches } : null)
         const tentative = matches.matches.filter((match) => match.recovery).length
         setStatus(tentative ? `Found ${matches.matches.length - tentative} matches · ${tentative} tentative recoveries` : `Found ${matches.matches.length} matching spores`)
       })().catch((error: unknown) => {
@@ -433,7 +473,7 @@ function App() {
       matchingWorkerRejectRef.current?.(new Error('Detection cancelled'))
       matchingWorkerRejectRef.current = null
     }
-  }, [referenceRect, matchingSettings, imageUrl])
+  }, [referenceRect, referenceSamples, knownReferenceRects, matchingSettings, imageUrl])
   const interactionRef = useRef({ tool, calibration })
   interactionRef.current = { tool, calibration }
   const detectionPixelsPerUnit = calibration
@@ -976,9 +1016,21 @@ function App() {
     if (!calibration || detecting || matchingBusy) return
     resetAutoDetect()
     setMobilePanel(null)
-    setSelectingReference(true)
     setTool('measure')
     setCalibrationDraft(null)
+    const measuredBoxes = measurements.flatMap((measurement) => measurement.kind === 'box' ? [measurement.rect] : [])
+    if (measuredBoxes.length >= LEARNED_REFERENCE_MINIMUM) {
+      const learned = learnedReferenceBoxes(measuredBoxes)
+      setSporeReference({
+        ...learned,
+        source: 'learned',
+        features: null,
+        matches: null,
+      })
+      setStatus('Analysing reference spore…')
+      return
+    }
+    setSelectingReference(true)
     setStatus('Click a representative spore to use as the reference')
   }
 
@@ -1513,7 +1565,7 @@ function App() {
     }
     if (selectingReference) {
       referenceTokenRef.current += 1
-      setSporeReference({ rect, features: null, matches: null })
+      setSporeReference({ rect, source: 'manual', features: null, matches: null })
       setSelectingReference(false)
       setBoxEditor(null)
       setMobilePanel(null)
@@ -1630,7 +1682,27 @@ function App() {
 
   const translatedStatus = translateStatus(status, locale)
   const compactStatus = translatedStatus.split(/\s+·\s+|:\s+(?![^()]*\))/, 1)[0]
-  const detectionMatchSummary = sporeReference?.matches && <p className="detection-match-count" role="status">{t('{count} direct + split matches (+ reference)', { count: directSplitMatchCount })}</p>
+  const detectionMatchSummary = sporeReference?.matches && <p className="detection-match-count" role="status">{t(
+    sporeReference.source === 'manual' ? '{count} direct + split matches (+ reference)' : '{count} direct + split matches',
+    { count: directSplitMatchCount },
+  )}</p>
+  const learnedOutlinePaths = sporeReference?.source === 'learned' && sporeReference.features?.sampleOutlines
+    ? sporeReference.features.sampleOutlines.flatMap((outline, index) => {
+        const rect = sporeReference.sampleRects?.[index]
+        if (!rect || !outline.length) return []
+        const radians = -rect.angle * Math.PI / 180
+        const cosine = Math.cos(radians)
+        const sine = Math.sin(radians)
+        const points = outline.map((point) => {
+          const dx = point.x - rect.centerX
+          const dy = point.y - rect.centerY
+          const localX = dx * cosine - dy * sine
+          const localY = dx * sine + dy * cosine
+          return `${50 + localX / rect.width * 84},${30 + localY / rect.height * 44}`
+        })
+        return [points.join(' ')]
+      })
+    : []
   const tentativeRecoveryControl = <label><input type="checkbox" checked={includeTentativeMeasurements} onChange={(event) => setIncludeTentativeMeasurements(event.target.checked)} />{sporeReference?.matches ? t('Include tentative recoveries ({count})', { count: tentativeMatchCount }) : t('Include tentative recoveries')}</label>
   const reviewDetectionsButton = <button className="button" type="button" disabled={matchingBusy || recordingDetections || !exportableDetections.length || measurements.length >= MAX_IMAGE_RECORD_MEASUREMENTS} onClick={openDetectionReview}><Plus size={16} aria-hidden="true" />{sporeReference?.matches ? t('Review detections ({count})', { count: exportableDetections.length }) : t('Review detections')}</button>
 
@@ -1658,6 +1730,10 @@ function App() {
             setMobilePanel('detection')
             requestAnimationFrame(() => previewButtonRef.current?.focus())
           }}><Settings2 size={16} />{t('Detection settings')}</button>}
+          {calibration && <label className="mobile-menu-multi-pipeline-control">
+            <input type="checkbox" checked={!!matchingSettings.multiPipeline} onChange={(event) => setMatchingSettings((current) => ({ ...current, multiPipeline: event.target.checked }))} />
+            <span>{t('Multi-pipeline matching (slower)')}</span>
+          </label>}
           <button className="button button-quiet" type="button" onClick={() => { setMobileMenuOpen(false); setLibraryOpen(true) }}><FolderOpen size={16} />{t('Saved projects')}</button>
           <button className="button button-quiet" type="button" title={t('Import ZIP project or image record CSV')} onClick={() => { setMobileMenuOpen(false); importInputRef.current?.click() }}>{t('Import project')}</button>
           <input ref={importInputRef} className="visually-hidden" type="file" accept=".zip,.myproj,.csv,application/zip,text/csv,image/*" multiple onChange={handleImport} />
@@ -1868,6 +1944,13 @@ function App() {
               <span id="detection-settings-title">{t('Detection settings')}</span>
               <button ref={previewButtonRef} className="text-button detection-preview-open" type="button" disabled={!imageSize || detecting} onClick={() => setPreviewOpen(true)}>{t('Detection preview')}</button>
             </div>
+            <p className="auto-detect-profile-hint">{boxMeasurements.length >= LEARNED_REFERENCE_MINIMUM
+              ? t(boxMeasurements.length === 1 ? 'Uses a profile from one reviewed measurement.' : 'Uses a learned profile from {count} reviewed measurements.', { count: boxMeasurements.length })
+              : t('Measure a spore to create a profile, or select a reference manually.')}</p>
+            {boxMeasurements.length >= LEARNED_REFERENCE_MINIMUM && !selectingReference && <label className="multi-pipeline-control learned-multi-pipeline-control">
+              <input type="checkbox" checked={!!matchingSettings.multiPipeline} onChange={(event) => setMatchingSettings((current) => ({ ...current, multiPipeline: event.target.checked }))} />
+              <span>{t('Multi-pipeline matching (slower)')}</span>
+            </label>}
             {selectingReference && <div className="auto-detect-step" role="group" aria-label={t('Auto-detect')}>
               <div className="auto-detect-step-content">
                 <span role="status">{t('Click a representative spore on the image. You can refine the box before accepting it.')}</span>
@@ -1881,9 +1964,10 @@ function App() {
             {sporeReference && !selectingReference && <div className="auto-detect-reference" aria-busy={matchingBusy}>
               <button className="close-detection-flow" type="button" title={t('Clear reference')} aria-label={t('Clear reference')} onClick={discardAutoDetect}><span aria-hidden="true">×</span></button>
               <i aria-hidden="true" />
-              <span>{t('Reference spore')}</span>
+              <span>{t(sporeReference.source === 'learned' ? 'Learned spore profile' : 'Reference spore')}</span>
               <strong>{formatLength(sporeReference.rect.width / calibration.pixelsPerUnit)} × {formatLength(sporeReference.rect.height / calibration.pixelsPerUnit)} {calibration.unit} · Q {(sporeReference.rect.width / sporeReference.rect.height).toFixed(2)}</strong>
               {sporeReference.features && <small>{t('Area {area} {unit}²', { area: formatLength(sporeReference.features.area / calibration.pixelsPerUnit ** 2), unit: calibration.unit })}</small>}
+              {sporeReference.source === 'learned' && <small>{t(sporeReference.sampleRects?.length === 1 ? 'Profile built from one reviewed measurement' : 'Profile built from {count} reviewed measurements', { count: sporeReference.sampleRects?.length ?? 0 })}</small>}
               {matchingBusy && <div className="matching-progress" role="group" aria-label={t('Detection progress')}>
                 <span className="activity-spinner" aria-hidden="true" />
                 <span role="status">{t(sporeReference.features ? 'Searching the image for matching spores…' : 'Analysing…')}</span>
@@ -1892,6 +1976,14 @@ function App() {
               {sporeReference.features && <svg className="reference-histogram" viewBox="0 0 255 40" preserveAspectRatio="none" role="img" aria-label={t('Reference grayscale histogram')}>
                 <polyline points={sporeReference.features.histogram.map((value, bin, all) => `${bin},${40 - value / Math.max(...all) * 38}`).join(' ')} />
               </svg>}
+              {learnedOutlinePaths.length > 0 && <div className="learned-outline-overlay">
+                <svg viewBox="0 0 100 60" role="img" aria-label={t('Overlay of reviewed spore outlines')}>
+                  <line x1="50" y1="4" x2="50" y2="56" aria-hidden="true" />
+                  <line x1="4" y1="30" x2="96" y2="30" aria-hidden="true" />
+                  {learnedOutlinePaths.map((points, index) => <polyline key={index} points={points} />)}
+                </svg>
+                <span>{t('Aligned profile overlay')}</span>
+              </div>}
               {expertMode && <fieldset className="matching-controls">
                 <legend>{t('Outline matching')}</legend>
                 <label className="detection-field">
@@ -1909,7 +2001,7 @@ function App() {
                 <div className="matching-options">
                   <label><input type="checkbox" checked={!!matchingSettings.relativeContrast} onChange={(event) => setMatchingSettings((current) => ({ ...current, relativeContrast: event.target.checked }))} />{t('Contrast-relative matching')}</label>
                   <label><input type="checkbox" checked={!!matchingSettings.recoverIncompleteRims} onChange={(event) => setMatchingSettings((current) => ({ ...current, recoverIncompleteRims: event.target.checked }))} />{t('Recover incomplete rims')}</label>
-                  <label><input type="checkbox" checked={!!matchingSettings.multiPipeline} onChange={(event) => setMatchingSettings((current) => ({ ...current, multiPipeline: event.target.checked }))} />{t('Multi-pipeline matching (slower)')}</label>
+                  {boxMeasurements.length < LEARNED_REFERENCE_MINIMUM && <label><input type="checkbox" checked={!!matchingSettings.multiPipeline} onChange={(event) => setMatchingSettings((current) => ({ ...current, multiPipeline: event.target.checked }))} />{t('Multi-pipeline matching (slower)')}</label>}
                 </div>
                 {matchingSettings.multiPipeline && <label className="detection-field">
                   <span>{t('Minimum votes')}<output>{matchingSettings.minVotes ?? 2}/4</output></span>
@@ -2095,11 +2187,7 @@ function App() {
       </section>
       <nav className="mobile-workflow" aria-label={t(selectingReference || matchingBusy ? 'Auto-detect' : 'Workflow')}>
         {(selectingReference || matchingBusy) ? <>
-          {selectingReference ? <label className="mobile-multi-pipeline-control">
-              <input type="checkbox" checked={!!matchingSettings.multiPipeline} onChange={(event) => setMatchingSettings((current) => ({ ...current, multiPipeline: event.target.checked }))} />
-              <span>{t('Multi-pipeline matching (slower)')}</span>
-            </label>
-            : <span className="mobile-detection-running" role="status">{t('Detecting…')}</span>}
+          <span className="mobile-detection-running" role="status">{t(selectingReference ? 'Auto-detect' : 'Detecting…')}</span>
           <button type="button" onClick={cancelAutoDetect}>{t('Cancel')}</button>
         </> : processingOpen ? (
           <button type="button" data-panel="crop" aria-controls="measure-panel" aria-expanded={mobilePanel === 'crop'} onClick={() => setMobilePanel((panel) => panel === 'crop' ? null : 'crop')}>{t(calibration || measurements.length ? 'Crop image' : 'Crop and resample')}</button>

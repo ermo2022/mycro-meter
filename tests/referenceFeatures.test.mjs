@@ -20,7 +20,7 @@ const { outputText } = ts.transpileModule(source, {
 })
 const module = { exports: {} }
 new Function('require', 'module', 'exports', outputText)(() => ({ loadOpenCv: async () => browserCv }), module, module.exports)
-const { analyzeReferencePatch, analyzeReferenceContext, extractPatch, extractReferenceFeatures } = module.exports
+const { analyzeReferencePatch, analyzeReferenceContext, extractPatch, extractReferenceFeatures, learnReferenceFeatures } = module.exports
 
 function ringPatch(size, outerRadius, innerRadius, spore, hole, background) {
   const data = new Uint8Array(size * size)
@@ -148,4 +148,32 @@ test('rotated padded reference preserves manual geometry and tight-box appearanc
     if (originalDocument === undefined) delete globalThis.document
     else globalThis.document = originalDocument
   }
+})
+
+test('learned reference uses robust median geometry and a majority-polarity appearance model', () => {
+  const histogram = (darkBin) => Array.from({ length: 256 }, (_, bin) => bin === darkBin ? 1 : 0)
+  const samples = [
+    { width: 20, height: 10, q: 2, area: 120, histogram: histogram(20), outline: [{ x: 1, y: 1 }], polarity: 'dark' },
+    { width: 22, height: 11, q: 2, area: 130, histogram: histogram(30), outline: [{ x: 2, y: 2 }], polarity: 'dark' },
+    { width: 24, height: 12, q: 2, area: 140, histogram: histogram(40), outline: [{ x: 3, y: 3 }], polarity: 'dark' },
+    { width: 80, height: 40, q: 2, area: 500, histogram: histogram(220), outline: [{ x: 4, y: 4 }], polarity: 'bright' },
+  ]
+
+  const learned = learnReferenceFeatures(samples)
+  assert.equal(learned.width, 23)
+  assert.equal(learned.height, 11.5)
+  assert.equal(learned.q, 2)
+  assert.equal(learned.area, 135)
+  assert.equal(learned.polarity, 'dark')
+  assert.equal(learned.histogram[20], 1 / 3)
+  assert.equal(learned.histogram[30], 1 / 3)
+  assert.equal(learned.histogram[40], 1 / 3)
+  assert.equal(learned.histogram[220], 0)
+  assert.equal(learned.sampleOutlines.length, samples.length)
+})
+
+test('a single reviewed spore provides its own reference geometry and appearance', () => {
+  const histogram = Array.from({ length: 256 }, (_, bin) => bin === 40 ? 1 : 0)
+  const sample = { width: 20, height: 10, q: 2, area: 120, histogram, outline: [{ x: 25, y: 30 }], polarity: 'dark' }
+  assert.deepEqual(learnReferenceFeatures([sample]), { ...sample, sampleOutlines: [sample.outline] })
 })

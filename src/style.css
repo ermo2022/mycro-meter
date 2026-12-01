@@ -140,7 +140,7 @@ button:disabled { opacity: .42; cursor: not-allowed; }
 .brand-mark i { width: 5px; height: 5px; z-index: 1; background: var(--acid); border-radius: 50%; }
 .topbar-file { min-width: 0; overflow: hidden; color: #aab8b1; font-family: var(--mono); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
 .topbar-actions { margin-left: auto; display: flex; align-items: center; gap: 17px; }
-.button.mobile-menu-toggle, .button.mobile-detection-settings, .mobile-workflow, .tool-button.mobile-panel-close, .mobile-panel-title, .mobile-reference-prompt, .mobile-detection-actions, .mobile-storage-status { display: none; }
+.button.mobile-menu-toggle, .button.mobile-detection-settings, .mobile-menu-multi-pipeline-control, .mobile-workflow, .tool-button.mobile-panel-close, .mobile-panel-title, .mobile-reference-prompt, .mobile-detection-actions, .mobile-storage-status { display: none; }
 .language-picker { display: flex; align-items: center; gap: 6px; color: #bac6bf; font-size: 11px; }
 .language-picker select { height: 29px; padding: 0 7px; color: #f5f5ec; border: 1px solid #50635c; border-radius: 3px; background: var(--forest); font-size: 11px; }
 .offline-indicator { display: flex; align-items: center; gap: 7px; color: #bac6bf; font-size: 11px; }
@@ -330,6 +330,7 @@ kbd { min-width: 15px; padding: 1px 3px; color: #59695b; border: 1px solid #b2c2
 .auto-detect-step-content { display: grid; gap: 8px; min-width: 0; }
 .multi-pipeline-control { display: flex; align-items: center; gap: 7px; min-height: 32px; font-weight: 600; cursor: pointer; }
 .multi-pipeline-control input { flex: 0 0 auto; accent-color: var(--forest); }
+.auto-detect-profile-hint { margin: 7px 0 0; color: #65736a; font-size: 11px; line-height: 1.35; }
 .auto-detect-reference { display: grid; grid-template-columns: 12px minmax(0, 1fr) auto; align-items: center; gap: 4px 8px; margin-top: 10px; color: #33463b; font-size: 12px; }
 .auto-detect-reference i { width: 12px; height: 12px; border: 2px solid #e0a800; border-radius: 2px; }
 .auto-detect-reference strong { grid-column: 2 / 4; grid-row: 2; font-family: var(--mono); font-size: 11px; font-weight: 500; }
@@ -338,6 +339,10 @@ kbd { min-width: 15px; padding: 1px 3px; color: #59695b; border: 1px solid #b2c2
 .close-detection-flow:hover { color: #33463b; background: #dfe8cc; }
 .reference-histogram { grid-column: 2 / 4; width: 100%; height: 40px; border-bottom: 1px solid #cbd3c9; background: #f3f5ed; }
 .reference-histogram polyline { fill: none; stroke: #b88a00; stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+.learned-outline-overlay { grid-column: 2 / 4; display: grid; grid-template-columns: 88px minmax(0, 1fr); align-items: center; gap: 8px; margin-top: 3px; color: #65736a; font-size: 10px; }
+.learned-outline-overlay svg { width: 88px; height: 54px; background: #f3f5ed; border: 1px solid #d5ddd2; }
+.learned-outline-overlay line { stroke: #cbd3c9; stroke-width: .5; stroke-dasharray: 2 2; }
+.learned-outline-overlay polyline { fill: none; stroke: #22826c; stroke-width: 1.1; opacity: .42; vector-effect: non-scaling-stroke; }
 .auto-detect-reference > .close-detection-flow { grid-column: 3; grid-row: 1; }
 .matching-controls { grid-column: 1 / -1; min-width: 0; margin: 10px 0 0; padding: 8px 0 0; border: 0; border-top: 1px solid #cbd3c9; }
 .matching-controls legend { padding: 0 6px 0 0; font-size: 12px; font-weight: 600; }
@@ -561,10 +566,13 @@ kbd { min-width: 15px; padding: 1px 3px; color: #59695b; border: 1px solid #b2c2
   .app-shell { height: 100dvh; min-height: 0; }
   .app-shell .topbar { position: relative; z-index: 8; flex: 0 0 54px; flex-wrap: nowrap; padding: 0 12px; }
   .button.mobile-menu-toggle { display: inline-flex; min-height: 40px; margin-left: auto; }
-  .app-shell .topbar-actions { position: absolute; top: 100%; right: 0; width: min(280px, 100vw); display: none; flex-direction: column; align-items: stretch; gap: 6px; padding: 12px; background: var(--forest); box-shadow: 0 8px 18px #08100d55; }
+  .app-shell .topbar-actions { position: absolute; top: 100%; right: 0; width: min(280px, 100vw); max-height: calc(100dvh - 54px); overflow-y: auto; display: none; flex-direction: column; align-items: stretch; gap: 6px; padding: 12px; background: var(--forest); box-shadow: 0 8px 18px #08100d55; }
   .app-shell .topbar-actions[data-mobile-open="true"] { display: flex; }
   .topbar-actions .button { min-height: 44px; justify-content: flex-start; }
   .topbar-actions .mobile-detection-settings { display: inline-flex; }
+  .mobile-menu-multi-pipeline-control { display: flex; align-items: center; gap: 9px; min-height: 44px; padding: 0 13px; color: #f5f5ec; border: 1px solid #50635c; border-radius: 4px; font-size: 12px; font-weight: 600; cursor: pointer; }
+  .mobile-menu-multi-pipeline-control input { width: 18px; height: 18px; flex: 0 0 auto; margin: 0; accent-color: var(--acid); }
+  .mobile-menu-multi-pipeline-control:focus-within { outline: 2px solid var(--acid); outline-offset: 2px; }
   .topbar-actions .language-picker { justify-content: space-between; min-height: 44px; font-size: 12px; }
   .topbar-actions .language-picker select { min-height: 40px; font-size: 12px; }
   .workspace, .workspace.is-cropping { grid-template-columns: minmax(0, 1fr); grid-template-rows: 48px minmax(0, 1fr); }
@@ -610,9 +618,7 @@ kbd { min-width: 15px; padding: 1px 3px; color: #59695b; border: 1px solid #b2c2
   .mobile-workflow:empty { display: none; }
   .mobile-workflow button { flex: 1 0 auto; min-height: 44px; padding: 0 10px; color: #43524a; border: 0; border-radius: 4px; background: transparent; cursor: pointer; font-size: 12px; font-weight: 600; }
   .mobile-workflow button[aria-expanded="true"] { color: var(--forest); background: #edf4d6; }
-  .mobile-multi-pipeline-control { display: flex; flex: 1 1 auto; align-items: center; gap: 8px; min-width: 0; min-height: 44px; padding: 4px 10px; color: #33463b; font-size: 12px; font-weight: 600; cursor: pointer; }
-  .mobile-multi-pipeline-control input { flex: 0 0 auto; width: 18px; height: 18px; margin: 0; accent-color: var(--forest); }
-  .mobile-multi-pipeline-control span { line-height: 1.2; }
+  .learned-multi-pipeline-control { display: none; }
   .mobile-detection-running { display: flex; flex: 1 1 auto; align-items: center; min-width: 0; padding: 4px 10px; color: #33463b; font-size: 12px; font-weight: 600; }
   .detection-notice { bottom: calc(64px + env(safe-area-inset-bottom)); }
 }
