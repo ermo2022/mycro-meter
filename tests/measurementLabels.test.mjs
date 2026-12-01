@@ -64,8 +64,16 @@ test('exiting auto-detect discards session drafts without changing recorded meas
     }
     const referenceTokenRef = { current: 4 }
     const detectionEpochRef = { current: 2 }
+    let terminated = 0
+    let cancelled = 0
+    const matchingWorkerRef = { current: { terminate() { terminated += 1 } } }
+    const matchingWorkerRejectRef = { current(error) {
+      assert.equal(error.message, 'Detection cancelled')
+      assert.equal(referenceTokenRef.current, 5, 'invalidate results before rejecting the job')
+      cancelled += 1
+    } }
     const dependencies = {
-      referenceTokenRef, detectionEpochRef,
+      referenceTokenRef, detectionEpochRef, matchingWorkerRef, matchingWorkerRejectRef,
       selectingReference: state.selectingReference, editingReviewId: state.editingReviewId,
       ...Object.fromEntries(Object.keys(state).map(key => [
         `set${key[0].toUpperCase()}${key.slice(1)}`, value => { state[key] = value },
@@ -75,6 +83,10 @@ test('exiting auto-detect discards session drafts without changing recorded meas
     reset()
     assert.equal(referenceTokenRef.current, 5, phase)
     assert.equal(detectionEpochRef.current, 3, phase)
+    assert.equal(terminated, 1, phase)
+    assert.equal(cancelled, 1, phase)
+    assert.equal(matchingWorkerRef.current, null, phase)
+    assert.equal(matchingWorkerRejectRef.current, null, phase)
     assert.deepEqual(state, {
       boxEditor: null, selectingReference: false, sporeReference: null, matchingBusy: false,
       detectionReview: null, detectionReviewError: null, editingReviewId: null,
@@ -82,6 +94,8 @@ test('exiting auto-detect discards session drafts without changing recorded meas
       manualStart: null, manualDraft: null, detecting: false, measurements, matchingSettings,
     }, phase)
     reset()
+    assert.equal(terminated, 1, 'repeated exits do not terminate a different worker')
+    assert.equal(cancelled, 1, 'repeated exits do not reject again')
     assert.equal(state.sporeReference, null, 'repeated exits remain safe')
   }
 })
@@ -111,6 +125,7 @@ test('loading and unloading images clear the complete pending auto-detect sessio
       Image: class { naturalWidth = 600; naturalHeight = 400; constructor() { image = this } },
       MAX_IMAGE_RECORD_IMAGE_PIXELS: 40_000_000,
       imageLoadEpochRef: { current: 0 }, referenceTokenRef, detectionEpochRef: { current: 0 },
+      matchingWorkerRef: { current: null }, matchingWorkerRejectRef: { current: null },
       imageRef: { current: {} }, measurementGestureRef: { current: {} },
       autoCircularCropAppliedRef: { current: true }, lastDetectionPointRef: { current: {} },
       selectingReference: false, editingReviewId: 'candidate-1',

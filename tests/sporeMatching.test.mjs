@@ -461,6 +461,58 @@ function histogramForBox(rgba, box, scale = 1) {
   }
 }
 
+test('worker matching reads raw canvas pixels without DOM APIs and preserves detection results', async () => {
+  const { rgba, rect, reference } = matchingFixture()
+  const workerSource = ts.transpileModule(
+    readFileSync(new URL('../src/sporeMatching.worker.ts', import.meta.url), 'utf8'),
+    { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } },
+  ).outputText
+  const workerDependencies = name => name === './sporeMatching' ? module.exports : dependencies(name)
+  try {
+    for (const multiPipeline of [false, true]) {
+      let response
+      let closed = 0
+      const worker = { cv: Promise.resolve(cv), postMessage(value) { response = structuredClone(value) } }
+      const bitmap = { width: rgba.cols, height: rgba.rows, close() { closed += 1 } }
+      class OffscreenCanvas {
+        constructor(width, height) { this.width = width; this.height = height }
+        getContext() {
+          return {
+            drawImage() {},
+            getImageData: () => ({ data: new Uint8ClampedArray(rgba.data) }),
+          }
+        }
+      }
+      new Function('require', 'exports', 'self', 'OffscreenCanvas', workerSource)(
+        workerDependencies, {}, worker, OffscreenCanvas,
+      )
+      const tuning = { ...module.exports.DEFAULT_MATCHING_SETTINGS, multiPipeline }
+      await worker.onmessage({ data: { image: bitmap, reference, referenceBox: rect, tuning } })
+      assert.equal(response.error, undefined)
+      assert.deepEqual(response.result, matchSporePixels(cv, rgba, reference, rect, 1, undefined, {
+        ...DEFAULT_CANDIDATE_PREPROCESSING, tuning,
+      }))
+      assert.ok(response.result.matches.some(match => Math.abs(match.centerX - 180.5) < 2))
+      assert.equal(closed, 1, 'release transferred bitmap after matching')
+    }
+
+    let response
+    let closed = 0
+    const worker = { cv: Promise.resolve(cv), postMessage(value) { response = value } }
+    new Function('require', 'exports', 'self', 'OffscreenCanvas', workerSource)(
+      workerDependencies, {}, worker, class { getContext() { return null } },
+    )
+    await worker.onmessage({ data: {
+      image: { width: 240, height: 140, close() { closed += 1 } },
+      reference, referenceBox: rect, tuning: module.exports.DEFAULT_MATCHING_SETTINGS,
+    } })
+    assert.deepEqual(response, { error: 'Canvas is unavailable' })
+    assert.equal(closed, 1, 'release bitmap on worker failure')
+  } finally {
+    rgba.delete()
+  }
+})
+
 test('independent edge proposals survive missing intensity masks and retain source coordinates', () => {
   const { rgba, rect, reference } = matchingFixture()
   const reduced = new cv.Mat()

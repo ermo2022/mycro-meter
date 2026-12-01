@@ -8,7 +8,9 @@ import { formatDeciles, formatMycologicalSummary, formatSummary, summarize, type
 import { DetectionReviewDialog, type DetectionReviewItem } from './DetectionReviewDialog'
 import { createDetectionPreview, detectCircularImage, detectClickedObject, loadOpenCv, type DetectionPreview, type DetectionRegion, type NoiseFilter } from './objectDetection'
 import { extractReferenceFeatures, type ReferenceFeatures } from './referenceFeatures'
-import { boxIntersectionOverUnion, DEFAULT_MATCHING_SETTINGS, findMatchingSpores, type MatchingSettings, type SporeMatchResult } from './sporeMatching'
+import { boxIntersectionOverUnion, DEFAULT_MATCHING_SETTINGS, type MatchingSettings, type SporeMatchResult } from './sporeMatching'
+import matchingWorkerUrl from './sporeMatching.worker.ts?worker&url'
+import openCvUrl from '../vendor/opencv.js?url'
 import { boxBounds, boxContainsPoint, boxCorners, boxHandles, constrainBoxToImage, longAxisFirst, normalizeOrientedBox, resizeOrientedBox, rotateOrientedBox, type BoxHandle, type OrientedBox } from './boxGeometry'
 import { detectionsToMeasurements, imageRecordCsv, MAX_IMAGE_RECORD_CSV_BYTES, MAX_IMAGE_RECORD_IMAGE_PIXELS, MAX_IMAGE_RECORD_MEASUREMENTS, measurementSetBoxes, measurementSetCsv, parseImageRecordCsv, rawMeasurementsCsv, units, type Calibration, type ImageMeasurementData, type Measurement, type MeasurementSetImage, type Point, type Unit } from './measurementCsv'
 
@@ -323,6 +325,8 @@ function App() {
   const [includeTentativeMeasurements, setIncludeTentativeMeasurements] = useState(false)
   const [recordingDetections, setRecordingDetections] = useState(false)
   const referenceTokenRef = useRef(0)
+  const matchingWorkerRef = useRef<Worker | null>(null)
+  const matchingWorkerRejectRef = useRef<((error: Error) => void) | null>(null)
   const [manualStart, setManualStart] = useState<Point | null>(null)
   const [manualDraft, setManualDraft] = useState<DetectionRegion | null>(null)
   const [dragOrigin, setDragOrigin] = useState<Point | null>(null)
@@ -359,13 +363,64 @@ function App() {
         if (!isCurrent()) return
         setSporeReference({ rect: referenceRect, features, matches: null })
         setStatus('Searching the image for matching spores…')
-        const matches = await findMatchingSpores(image, features, referenceRect, matchingSettings)
+        const bitmap = await createImageBitmap(image)
+        if (!isCurrent()) {
+          bitmap.close()
+          return
+        }
+        const matches = await new Promise<SporeMatchResult>((resolve, reject) => {
+          let worker: Worker
+          try {
+            worker = new Worker(`${import.meta.env.BASE_URL}opencv-worker.js`)
+          } catch (error) {
+            bitmap.close()
+            reject(error)
+            return
+          }
+          matchingWorkerRef.current = worker
+          matchingWorkerRejectRef.current = reject
+          const finish = () => {
+            if (matchingWorkerRef.current === worker) {
+              matchingWorkerRef.current = null
+              matchingWorkerRejectRef.current = null
+            }
+            worker.terminate()
+          }
+          worker.onmessage = (event: MessageEvent<{ result?: SporeMatchResult; error?: string }>) => {
+            finish()
+            if (event.data.error) reject(new Error(event.data.error))
+            else if (event.data.result) resolve(event.data.result)
+            else reject(new Error('Detection failed'))
+          }
+          worker.onerror = (event) => {
+            finish()
+            reject(new Error(event.message || 'Detection worker failed'))
+          }
+          worker.onmessageerror = () => {
+            finish()
+            reject(new Error('Detection worker returned unreadable data'))
+          }
+          try {
+            worker.postMessage({
+              openCvUrl: new URL(openCvUrl, window.location.href).href,
+              entryUrl: new URL(matchingWorkerUrl, window.location.href).href,
+              request: { image: bitmap, reference: features, referenceBox: referenceRect, tuning: matchingSettings },
+            }, [bitmap])
+          } catch (error) {
+            finish()
+            bitmap.close()
+            reject(error)
+          }
+        })
         if (!isCurrent()) return
         setSporeReference({ rect: referenceRect, features, matches })
         const tentative = matches.matches.filter((match) => match.recovery).length
         setStatus(tentative ? `Found ${matches.matches.length - tentative} matches · ${tentative} tentative recoveries` : `Found ${matches.matches.length} matching spores`)
-      })().catch(() => {
-        if (isCurrent()) setStatus('Reference analysis failed · select the reference again')
+      })().catch((error: unknown) => {
+        if (isCurrent()) {
+          console.error('Reference analysis failed', error)
+          setStatus('Reference analysis failed · select the reference again')
+        }
       }).finally(() => {
         if (isCurrent()) setMatchingBusy(false)
       })
@@ -373,6 +428,10 @@ function App() {
     return () => {
       window.clearTimeout(timer)
       if (referenceTokenRef.current === token) referenceTokenRef.current += 1
+      matchingWorkerRef.current?.terminate()
+      matchingWorkerRef.current = null
+      matchingWorkerRejectRef.current?.(new Error('Detection cancelled'))
+      matchingWorkerRejectRef.current = null
     }
   }, [referenceRect, matchingSettings, imageUrl])
   const interactionRef = useRef({ tool, calibration })
@@ -894,6 +953,10 @@ function App() {
   const resetAutoDetect = () => {
     referenceTokenRef.current += 1
     detectionEpochRef.current += 1
+    matchingWorkerRef.current?.terminate()
+    matchingWorkerRef.current = null
+    matchingWorkerRejectRef.current?.(new Error('Detection cancelled'))
+    matchingWorkerRejectRef.current = null
     if (selectingReference || editingReviewId) setBoxEditor(null)
     setSelectingReference(false)
     setSporeReference(null)
@@ -920,8 +983,9 @@ function App() {
   }
 
   const cancelAutoDetect = () => {
+    const wasRunning = matchingBusy || detecting
     resetAutoDetect()
-    setStatus('Reference selection cancelled')
+    setStatus(wasRunning ? 'Detection cancelled' : 'Reference selection cancelled')
   }
 
   const discardAutoDetect = () => {
@@ -1642,10 +1706,11 @@ function App() {
             {imageSize && <button className="button button-small" type="button" onClick={setFit} disabled={!imageSize}>{t('Fit view')}</button>}
             {imageSize && <button className={`tool-button ${processingOpen ? 'is-active' : ''}`} type="button" title={t(calibration || measurements.length ? 'Crop image' : 'Crop and resample before calibration')} aria-label={t(calibration || measurements.length ? 'Crop image' : 'Crop and resample')} aria-pressed={processingOpen} disabled={cropBusy || detecting || matchingBusy || selectingReference} onClick={() => { if (processingOpen) { setProcessingOpen(false); setMobilePanel(null) } else openCrop() }}><Crop size={17} /></button>}
           </div>
-          {selectingReference && <div className="mobile-reference-prompt" role="status"><span>{t('Click a representative spore on the image. You can refine the box before accepting it.')}</span><button className="close-detection-flow" type="button" title={t('Cancel')} aria-label={t('Cancel')} onClick={cancelAutoDetect}><span aria-hidden="true">×</span></button></div>}
-          {(detecting || matchingBusy) && <div className="detection-progress" role="status">
+          {selectingReference && <div className="mobile-reference-prompt" role="status"><span>{t('Click a representative spore on the image. You can refine the box before accepting it.')}</span></div>}
+          {(detecting || matchingBusy) && <div className="detection-progress" role="group" aria-label={t('Detection progress')}>
             <span className="activity-spinner" aria-hidden="true" />
-            <span>{t(matchingBusy ? sporeReference?.features ? 'Searching the image for matching spores…' : 'Analysing reference spore…' : 'Detecting…')}</span>
+            <span role="status">{t(matchingBusy ? sporeReference?.features ? 'Searching the image for matching spores…' : 'Analysing reference spore…' : 'Detecting…')}</span>
+            {(selectingReference || matchingBusy) && <button className="button button-small detection-cancel" type="button" onClick={cancelAutoDetect}>{t('Cancel')}</button>}
           </div>}
           {calibration && boxMeasurements.length > 0 && <section className="spore-title-bar" aria-label={t('Mycological spore summary')}>
             <div className="summary-heading"><span className="eyebrow">{t(summaryMethodLabels[summarySettings.method])}</span><button className="tool-button" type="button" title={t('Configure mycological summary')} aria-label={t('Configure mycological summary')} onClick={() => setSummarySettingsOpen(true)}><Settings2 size={16} /></button></div>
@@ -1803,8 +1868,14 @@ function App() {
               <span id="detection-settings-title">{t('Detection settings')}</span>
               <button ref={previewButtonRef} className="text-button detection-preview-open" type="button" disabled={!imageSize || detecting} onClick={() => setPreviewOpen(true)}>{t('Detection preview')}</button>
             </div>
-            {selectingReference && <div className="auto-detect-step" role="status">
-              <span>{t('Click a representative spore on the image. You can refine the box before accepting it.')}</span>
+            {selectingReference && <div className="auto-detect-step" role="group" aria-label={t('Auto-detect')}>
+              <div className="auto-detect-step-content">
+                <span role="status">{t('Click a representative spore on the image. You can refine the box before accepting it.')}</span>
+                <label className="multi-pipeline-control">
+                  <input type="checkbox" checked={!!matchingSettings.multiPipeline} onChange={(event) => setMatchingSettings((current) => ({ ...current, multiPipeline: event.target.checked }))} />
+                  <span>{t('Multi-pipeline matching (slower)')}</span>
+                </label>
+              </div>
               <button className="close-detection-flow" type="button" title={t('Cancel')} aria-label={t('Cancel')} onClick={cancelAutoDetect}><span aria-hidden="true">×</span></button>
             </div>}
             {sporeReference && !selectingReference && <div className="auto-detect-reference" aria-busy={matchingBusy}>
@@ -1813,9 +1884,10 @@ function App() {
               <span>{t('Reference spore')}</span>
               <strong>{formatLength(sporeReference.rect.width / calibration.pixelsPerUnit)} × {formatLength(sporeReference.rect.height / calibration.pixelsPerUnit)} {calibration.unit} · Q {(sporeReference.rect.width / sporeReference.rect.height).toFixed(2)}</strong>
               {sporeReference.features && <small>{t('Area {area} {unit}²', { area: formatLength(sporeReference.features.area / calibration.pixelsPerUnit ** 2), unit: calibration.unit })}</small>}
-              {matchingBusy && <div className="matching-progress" role="status">
+              {matchingBusy && <div className="matching-progress" role="group" aria-label={t('Detection progress')}>
                 <span className="activity-spinner" aria-hidden="true" />
-                <span>{t(sporeReference.features ? 'Searching the image for matching spores…' : 'Analysing…')}</span>
+                <span role="status">{t(sporeReference.features ? 'Searching the image for matching spores…' : 'Analysing…')}</span>
+                <button className="button button-small detection-cancel" type="button" onClick={cancelAutoDetect}>{t('Cancel')}</button>
               </div>}
               {sporeReference.features && <svg className="reference-histogram" viewBox="0 0 255 40" preserveAspectRatio="none" role="img" aria-label={t('Reference grayscale histogram')}>
                 <polyline points={sporeReference.features.histogram.map((value, bin, all) => `${bin},${40 - value / Math.max(...all) * 38}`).join(' ')} />
@@ -2021,8 +2093,15 @@ function App() {
           </>}
         </aside>
       </section>
-      <nav className="mobile-workflow" aria-label={t('Workflow')}>
-        {processingOpen ? (
+      <nav className="mobile-workflow" aria-label={t(selectingReference || matchingBusy ? 'Auto-detect' : 'Workflow')}>
+        {(selectingReference || matchingBusy) ? <>
+          {selectingReference ? <label className="mobile-multi-pipeline-control">
+              <input type="checkbox" checked={!!matchingSettings.multiPipeline} onChange={(event) => setMatchingSettings((current) => ({ ...current, multiPipeline: event.target.checked }))} />
+              <span>{t('Multi-pipeline matching (slower)')}</span>
+            </label>
+            : <span className="mobile-detection-running" role="status">{t('Detecting…')}</span>}
+          <button type="button" onClick={cancelAutoDetect}>{t('Cancel')}</button>
+        </> : processingOpen ? (
           <button type="button" data-panel="crop" aria-controls="measure-panel" aria-expanded={mobilePanel === 'crop'} onClick={() => setMobilePanel((panel) => panel === 'crop' ? null : 'crop')}>{t(calibration || measurements.length ? 'Crop image' : 'Crop and resample')}</button>
         ) : <>
           {imageSize && <button type="button" data-panel="scale" aria-controls="measure-panel" aria-expanded={mobilePanel === 'scale'} onClick={() => setMobilePanel((panel) => panel === 'scale' ? null : 'scale')}>{t('Image scale')}</button>}

@@ -327,6 +327,9 @@ kbd { min-width: 15px; padding: 1px 3px; color: #59695b; border: 1px solid #b2c2
 .auto-detect-button:hover:not(:disabled) { background: #e2f68b; }
 .activity-spinner { flex: 0 0 14px; width: 14px; height: 14px; border: 2px solid currentColor; border-top-color: transparent; border-radius: 50%; animation: activity-spin .75s linear infinite; }
 .auto-detect-step { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 10px; padding: 10px 12px; color: #3c5732; border-left: 3px solid #839d41; background: #edf4d6; font-size: 12px; line-height: 1.4; }
+.auto-detect-step-content { display: grid; gap: 8px; min-width: 0; }
+.multi-pipeline-control { display: flex; align-items: center; gap: 7px; min-height: 32px; font-weight: 600; cursor: pointer; }
+.multi-pipeline-control input { flex: 0 0 auto; accent-color: var(--forest); }
 .auto-detect-reference { display: grid; grid-template-columns: 12px minmax(0, 1fr) auto; align-items: center; gap: 4px 8px; margin-top: 10px; color: #33463b; font-size: 12px; }
 .auto-detect-reference i { width: 12px; height: 12px; border: 2px solid #e0a800; border-radius: 2px; }
 .auto-detect-reference strong { grid-column: 2 / 4; grid-row: 2; font-family: var(--mono); font-size: 11px; font-weight: 500; }
@@ -366,6 +369,8 @@ kbd { min-width: 15px; padding: 1px 3px; color: #59695b; border: 1px solid #b2c2
 .detection-export-controls { grid-column: 1 / -1; display: grid; gap: 8px; margin-top: 10px; padding-top: 8px; border-top: 1px solid #cbd3c9; }
 .detection-match-count { grid-column: 1 / -1; margin: 0; color: #33463b; font-size: 12px; }
 .detection-progress { flex: 0 0 auto; display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 8px 12px; color: #203d31; border-bottom: 1px solid var(--line); background: #edf4d6; font-size: 12px; font-weight: 600; }
+.detection-progress > [role="status"] { flex: 1; min-width: 0; }
+.detection-cancel { margin-left: auto; flex: 0 0 auto; }
 .detection-export-controls > label, .mobile-detection-actions > label { display: flex; align-items: center; gap: 6px; min-height: 32px; font-size: 12px; }
 .detection-export-controls input, .mobile-detection-actions input { flex: 0 0 auto; accent-color: var(--forest); }
 .detection-export-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
@@ -605,6 +610,10 @@ kbd { min-width: 15px; padding: 1px 3px; color: #59695b; border: 1px solid #b2c2
   .mobile-workflow:empty { display: none; }
   .mobile-workflow button { flex: 1 0 auto; min-height: 44px; padding: 0 10px; color: #43524a; border: 0; border-radius: 4px; background: transparent; cursor: pointer; font-size: 12px; font-weight: 600; }
   .mobile-workflow button[aria-expanded="true"] { color: var(--forest); background: #edf4d6; }
+  .mobile-multi-pipeline-control { display: flex; flex: 1 1 auto; align-items: center; gap: 8px; min-width: 0; min-height: 44px; padding: 4px 10px; color: #33463b; font-size: 12px; font-weight: 600; cursor: pointer; }
+  .mobile-multi-pipeline-control input { flex: 0 0 auto; width: 18px; height: 18px; margin: 0; accent-color: var(--forest); }
+  .mobile-multi-pipeline-control span { line-height: 1.2; }
+  .mobile-detection-running { display: flex; flex: 1 1 auto; align-items: center; min-width: 0; padding: 4px 10px; color: #33463b; font-size: 12px; font-weight: 600; }
   .detection-notice { bottom: calc(64px + env(safe-area-inset-bottom)); }
 }
 @media (max-width: 340px) {
