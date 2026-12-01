@@ -163,7 +163,7 @@
     "Open a microscope image to start measuring": "Open een afbeelding om te beginnen",
     "Open {imageName} to restore its measurements": "Open {imageName} om de metingen te herstellen",
     "Choose image": "Afbeelding kiezen",
-    "Zoom and drag the ends to position them": "Zoom en versleep de uiteinden om ze te positioneren",
+    "Tap near an end to move it, or zoom and drag": "Tik naast een uiteinde om het te verplaatsen, of zoom en versleep",
     "Enter distance": "Afstand invoeren",
     "Known distance": "Bekende afstand",
     "Adjust points": "Punten aanpassen",
@@ -300,7 +300,7 @@
   "statuses": {
     "Open an image to begin": "Open een afbeelding om te beginnen",
     "Click two points on a known scale bar": "Selecteer twee punten van een bekende schaalbalk",
-    "Drag either end to adjust, then enter the distance": "Versleep een uiteinde om aan te passen en voer daarna de afstand in",
+    "Tap near either end or drag it to adjust, then enter the distance": "Tik naast een uiteinde of versleep het om aan te passen en voer daarna de afstand in",
     "That image could not be opened": "Deze afbeelding kon niet worden geopend",
     "Choose an image file": "Kies een afbeeldingsbestand",
     "That image could not be decoded": "Deze afbeelding kon niet worden geladen",

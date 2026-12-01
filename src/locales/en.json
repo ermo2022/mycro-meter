@@ -163,7 +163,7 @@
     "Open a microscope image to start measuring": "Open a microscope image to start measuring",
     "Open {imageName} to restore its measurements": "Open {imageName} to restore its measurements",
     "Choose image": "Choose image",
-    "Zoom and drag the ends to position them": "Zoom and drag the ends to position them",
+    "Tap near an end to move it, or zoom and drag": "Tap near an end to move it, or zoom and drag",
     "Enter distance": "Enter distance",
     "Known distance": "Known distance",
     "Adjust points": "Adjust points",
@@ -300,7 +300,7 @@
   "statuses": {
     "Open an image to begin": "Open an image to begin",
     "Click two points on a known scale bar": "Click two points on a known scale bar",
-    "Drag either end to adjust, then enter the distance": "Drag either end to adjust, then enter the distance",
+    "Tap near either end or drag it to adjust, then enter the distance": "Tap near either end or drag it to adjust, then enter the distance",
     "That image could not be opened": "That image could not be opened",
     "Choose an image file": "Choose an image file",
     "That image could not be decoded": "That image could not be decoded",

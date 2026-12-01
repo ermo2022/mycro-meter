@@ -214,7 +214,7 @@ function App() {
   const calibrationHandleRef = useRef<{ pointerId: number; key: 'start' | 'end' } | null>(null)
   const touchPointersRef = useRef(new Map<number, Point>())
   const pinchRef = useRef<{ distance: number; mid: Point; zoom: number; pan: Point } | null>(null)
-  const calibrationTapRef = useRef<{ pointerId: number; start: Point; point: Point } | null>(null)
+  const calibrationTapRef = useRef<{ pointerId: number; start: Point; point: Point; key?: 'start' | 'end' } | null>(null)
   const detectionEpochRef = useRef(0)
   const pointDetectionRef = useRef(false)
   const lastDetectionPointRef = useRef<Point | null>(null)
@@ -968,17 +968,20 @@ function App() {
       }
       setStatus('Click inside a saved measurement box')
     } else if (tool === 'calibrate') {
-      if (calibrationDraft && calibrationLocked && viewRef.current && imageSize) {
+      if (calibrationDraft && viewRef.current && imageSize) {
         const bounds = viewRef.current.getBoundingClientRect()
         const scale = Math.max(0.01, Math.min((bounds.width - 64) / imageSize.x, (bounds.height - 64) / imageSize.y) * zoom)
         const startGap = distance(point, calibrationDraft.start) * scale
-        const endGap = distance(point, calibrationDraft.end) * scale
+        const endGap = calibrationLocked ? distance(point, calibrationDraft.end) * scale : Infinity
         const grabRadius = 32
         if (Math.min(startGap, endGap) <= grabRadius) {
-          calibrationHandleRef.current = { pointerId: event.pointerId, key: startGap <= endGap ? 'start' : 'end' }
+          const key = startGap <= endGap ? 'start' : 'end'
+          calibrationTapRef.current = { pointerId: event.pointerId, start: { x: event.clientX, y: event.clientY }, point, key }
+          if (calibrationLocked) calibrationHandleRef.current = { pointerId: event.pointerId, key }
           event.currentTarget.setPointerCapture(event.pointerId)
+          return
         }
-        return
+        if (calibrationLocked) return
       }
       if (!calibrationDraft || !calibrationLocked) {
         // Touch commits on release so a pinch started by a second finger doesn't drop a point.
@@ -994,8 +997,10 @@ function App() {
     }
   }
 
-  const placeCalibrationPoint = (point: Point) => {
-    if (!calibrationDraft) {
+  const placeCalibrationPoint = (point: Point, key?: 'start' | 'end') => {
+    if (calibrationDraft && key) {
+      setCalibrationDraft(calibrationLocked ? { ...calibrationDraft, [key]: point } : { start: point, end: point })
+    } else if (!calibrationDraft) {
       setCalibrationDraft({ start: point, end: point })
       setCalibrationLocked(false)
     } else if (!calibrationLocked) {
@@ -1048,7 +1053,7 @@ function App() {
     if (touchPointersRef.current.size < 2) pinchRef.current = null
     const tap = calibrationTapRef.current
     calibrationTapRef.current = null
-    if (tap && tap.pointerId === event.pointerId && distance(tap.start, { x: event.clientX, y: event.clientY }) <= 8) placeCalibrationPoint(toImagePoint(event) ?? tap.point)
+    if (tap && tap.pointerId === event.pointerId && distance(tap.start, { x: event.clientX, y: event.clientY }) <= 8) placeCalibrationPoint(toImagePoint(event) ?? tap.point, tap.key)
     setDragOrigin(null)
     calibrationHandleRef.current = null
     if (!calibration || event.button !== 0) return
@@ -1601,7 +1606,7 @@ function App() {
         <aside className="tool-rail" aria-label={t('Tools')}>
           {imageSize && <div className="rail-group">
             {calibration && <button className={`tool-button ${tool === 'measure' ? 'is-active' : ''}`} type="button" title={t('Measure object')} aria-label={t('Measure object')} disabled={!calibration} onClick={() => { setMobilePanel(null); setTool('measure'); setCalibrationDraft(null); setManualStart(null); setManualDraft(null) }}><span className="tool-glyph box-glyph" /></button>}
-            <button className={`tool-button ${tool === 'calibrate' ? 'is-active' : ''}`} type="button" title={t('Calibrate scale')} aria-label={t('Calibrate scale')} onClick={() => { setMobilePanel(null); setTool('calibrate'); setManualStart(null); setManualDraft(null); setStatus(calibrationLocked ? 'Drag either end to adjust, then enter the distance' : 'Click two points on a known scale bar') }}><span className="tool-glyph calibrate-glyph" /></button>
+            <button className={`tool-button ${tool === 'calibrate' ? 'is-active' : ''}`} type="button" title={t('Calibrate scale')} aria-label={t('Calibrate scale')} onClick={() => { setMobilePanel(null); setTool('calibrate'); setManualStart(null); setManualDraft(null); setStatus(calibrationLocked ? 'Tap near either end or drag it to adjust, then enter the distance' : 'Click two points on a known scale bar') }}><span className="tool-glyph calibrate-glyph" /></button>
             {calibration && measurements.length > 0 && <button className={`tool-button ${tool === 'select' ? 'is-active' : ''}`} type="button" title={t('Select or edit a box')} aria-label={t('Select or edit a box')} disabled={!calibration || !measurements.length} onClick={() => { setMobilePanel(null); setTool('select') }}><span className="tool-glyph select-glyph"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 1.5v12l3.2-3.1 2.1 4.6 2-.9-2.1-4.5H12z" /></svg></span></button>}
             <button className={`tool-button ${tool === 'pan' ? 'is-active' : ''}`} type="button" title={t('Pan image')} aria-label={t('Pan image')} onClick={() => { setMobilePanel(null); setTool('pan') }}><span className="tool-glyph pan-glyph" /></button>
             <button className="tool-button" type="button" title={t('New image')} aria-label={t('New image')} onClick={() => fileInputRef.current?.click()}><ImageIcon size={16} aria-hidden="true" /></button>
@@ -1683,7 +1688,7 @@ function App() {
               <form className="calibration-popover" onSubmit={saveCalibration}>
                 {!calibrationEntering ? (
                   <div className="calibration-adjust">
-                    <span>{t('Zoom and drag the ends to position them')}</span>
+                    <span>{t('Tap near an end to move it, or zoom and drag')}</span>
                     <button className="button button-primary" type="button" onClick={() => setCalibrationEntering(true)}>{t('Enter distance')}</button>
                   </div>
                 ) : (<>
