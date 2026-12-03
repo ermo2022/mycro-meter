@@ -59,15 +59,16 @@ test('exiting auto-detect discards session drafts without changing recorded meas
   for (const phase of ['selecting', 'matching', 'results', 'reviewing', 'editing']) {
     const measurements = [{ id: 1, name: 'B1' }]
     const matchingSettings = { smoothing: 3, sensitivity: 6 }
+    const reviewRejections = [{ box: { centerX: 20, centerY: 30 } }]
     const state = {
       boxEditor: phase === 'selecting' || phase === 'editing' ? {} : null,
       selectingReference: phase === 'selecting',
       sporeReference: {}, matchingBusy: phase === 'matching',
       detectionReview: [{}], detectionReviewError: 'Review error',
       editingReviewId: phase === 'editing' ? 'candidate-1' : null,
-      recordingDetections: false, includeTentativeMeasurements: true, showRejectedOutlines: true,
+      recordingDetections: false, rejectingDetection: true, includeTentativeMeasurements: true, showRejectedOutlines: true,
       manualStart: {}, manualDraft: {}, detecting: phase === 'selecting',
-      measurements, matchingSettings,
+      measurements, matchingSettings, reviewRejections,
     }
     const referenceTokenRef = { current: 4 }
     const detectionEpochRef = { current: 2 }
@@ -97,8 +98,8 @@ test('exiting auto-detect discards session drafts without changing recorded meas
     assert.deepEqual(state, {
       boxEditor: null, selectingReference: false, sporeReference: null, matchingBusy: false,
       detectionReview: null, detectionReviewError: null, editingReviewId: null,
-      recordingDetections: false, includeTentativeMeasurements: false, showRejectedOutlines: false,
-      manualStart: null, manualDraft: null, detecting: false, measurements, matchingSettings,
+      recordingDetections: false, rejectingDetection: false, includeTentativeMeasurements: false, showRejectedOutlines: false,
+      manualStart: null, manualDraft: null, detecting: false, measurements, matchingSettings, reviewRejections,
     }, phase)
     reset()
     assert.equal(terminated, 1, 'repeated exits do not terminate a different worker')
@@ -110,7 +111,7 @@ test('exiting auto-detect discards session drafts without changing recorded meas
 test('loading and unloading images clear the complete pending auto-detect session', async () => {
   const declarations = new Map()
   function visit(node) {
-    if (ts.isVariableDeclaration(node) && ['resetAutoDetect', 'loadImage', 'unloadImage'].includes(node.name.getText(source))) {
+    if (ts.isVariableDeclaration(node) && ['resetAutoDetect', 'resetReviewRejections', 'loadImage', 'unloadImage'].includes(node.name.getText(source))) {
       declarations.set(node.name.getText(source), node.initializer.getText(source))
     }
     ts.forEachChild(node, visit)
@@ -125,6 +126,7 @@ test('loading and unloading images clear the complete pending auto-detect sessio
       sporeReference: {}, detectionReview: [{}], detectionReviewError: 'Review error',
       editingReviewId: 'candidate-1', boxEditor: {}, selectingReference: false,
       matchingBusy: true, recordingDetections: true,
+      rejectingDetection: true, reviewRejections: [{ box: {} }],
       includeTentativeMeasurements: true, showRejectedOutlines: true,
     }
     const referenceTokenRef = { current: 4 }
@@ -134,6 +136,7 @@ test('loading and unloading images clear the complete pending auto-detect sessio
       imageLoadEpochRef: { current: 0 }, referenceTokenRef, detectionEpochRef: { current: 0 },
       matchingWorkerRef: { current: null }, matchingWorkerRejectRef: { current: null },
       imageRef: { current: {} }, measurementGestureRef: { current: {} },
+      reviewRejectionsRef: { current: [...state.reviewRejections] },
       autoCircularCropAppliedRef: { current: true }, lastDetectionPointRef: { current: {} },
       selectingReference: false, editingReviewId: 'candidate-1',
       ...Object.fromEntries([...definitions.matchAll(/\b(set[A-Z]\w*)\(/g)].map(([, setter]) => [
@@ -151,10 +154,12 @@ test('loading and unloading images clear the complete pending auto-detect sessio
     for (const key of ['sporeReference', 'detectionReview', 'detectionReviewError', 'editingReviewId', 'boxEditor']) {
       assert.equal(state[key], null, `${action}: ${key}`)
     }
-    for (const key of ['selectingReference', 'matchingBusy', 'recordingDetections', 'includeTentativeMeasurements', 'showRejectedOutlines']) {
+    for (const key of ['selectingReference', 'matchingBusy', 'recordingDetections', 'rejectingDetection', 'includeTentativeMeasurements', 'showRejectedOutlines']) {
       assert.equal(state[key], false, `${action}: ${key}`)
     }
     assert.deepEqual(state.measurements, [], action)
+    assert.deepEqual(state.reviewRejections, [], `${action}: rejection profile cleared`)
+    assert.deepEqual(dependencies.reviewRejectionsRef.current, [], `${action}: worker rejection memory cleared`)
   }
 })
 

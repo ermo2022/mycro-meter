@@ -1,11 +1,14 @@
 import { boxCorners, longAxisFirst, normalizeBoxAngle, type GeometryPoint, type OrientedBox } from './boxGeometry'
 import { loadOpenCv } from './objectDetection'
+import { buildShapeTemplate, fitShapeTemplate, isShapeFitAccepted, searchShapeEdges, type ShapeFit } from './outlineShape'
 import { analyzeReferencePatch, extractPatch, type CvMat, type ReferenceFeatures } from './referenceFeatures'
 
 type OpenCv = typeof import('@techstark/opencv-js')
 type RotatedRect = ReturnType<OpenCv['minAreaRect']>
 
-export type SporeMatch = OrientedBox & { id: string; area: number; q: number; distance: number; relativeDistance?: number; source: 'direct' | 'watershed'; outline: GeometryPoint[]; recovery?: 'contrast' | 'rim' | 'relaxed' }
+export type RejectionSimilarity = { positiveDistance: number; negativeDistance: number }
+export type ReviewedRejection = { box: OrientedBox; features: ReferenceFeatures }
+export type SporeMatch = OrientedBox & { id: string; area: number; q: number; distance: number; relativeDistance?: number; source: 'direct' | 'watershed'; outline: GeometryPoint[]; recovery?: 'contrast' | 'rim' | 'relaxed' | 'shape'; rejectionSimilarity?: RejectionSimilarity }
 export type PipelineName = 'Gaussian adaptive' | 'Bilateral sensitive' | 'NL-means adaptive' | 'Edge outlines'
 export type PipelineDiagnostics = {
   name: PipelineName
@@ -25,8 +28,8 @@ export type VoteDiagnostic = {
 }
 export type MatchingDiagnostics = { pipelines: PipelineDiagnostics[]; groups: VoteDiagnostic[]; minVotes: number }
 export type SporeMatchResult = { matches: SporeMatch[]; candidates: number; directCandidates: number; clusterCandidates: number; rejectedOutlines: GeometryPoint[][]; diagnostics?: MatchingDiagnostics }
-export type MatchingSettings = { smoothing: number; sensitivity: number; sizeTolerance: number; relativeContrast?: boolean; recoverIncompleteRims?: boolean; multiPipeline?: boolean; minVotes?: number }
-export const DEFAULT_MATCHING_SETTINGS: MatchingSettings = { smoothing: 2, sensitivity: 5, sizeTolerance: 45, relativeContrast: true, recoverIncompleteRims: true, multiPipeline: false, minVotes: 2 }
+export type MatchingSettings = { smoothing: number; sensitivity: number; sizeTolerance: number; relativeContrast?: boolean; recoverIncompleteRims?: boolean; completeFromShape?: boolean; multiPipeline?: boolean; minVotes?: number }
+export const DEFAULT_MATCHING_SETTINGS: MatchingSettings = { smoothing: 2, sensitivity: 5, sizeTolerance: 45, relativeContrast: true, recoverIncompleteRims: true, completeFromShape: true, multiPipeline: false, minVotes: 2 }
 export type MatchLimits = { minArea: number; maxArea: number; maxDistance: number; qTolerance: number }
 export type MatchTrace = {
   stage: 'generated' | 'framePassed' | 'areaPassed' | 'geometry' | 'segmentAreaPassed' | 'evaluated' | 'rejected'
@@ -46,6 +49,7 @@ export type CandidatePreprocessing = {
   correctIllumination?: boolean
   tuning?: MatchingSettings
   referenceBoxes?: OrientedBox[]
+  rejections?: readonly ReviewedRejection[]
 }
 export const DEFAULT_CANDIDATE_PREPROCESSING: CandidatePreprocessing = { mask: 'adaptive', correctIllumination: true }
 
@@ -71,6 +75,7 @@ export function normalizeContrastHistogram(histogram: number[]) {
       sum += histogram[bin]
       if (sum >= probability) return bin
     }
+
     return histogram.length - 1
   }
   const low = quantile(0.05)
@@ -80,6 +85,23 @@ export function normalizeContrastHistogram(histogram: number[]) {
     normalized[Math.max(0, Math.min(31, Math.round((bin - low) * 31 / Math.max(1, span))))] += histogram[bin]
   }
   return { histogram: normalized, span }
+}
+
+/** Keep different kinds of rejected debris as separate examples rather than averaging them together. */
+export function rejectionProfileSimilarity(
+  candidate: Pick<ReferenceFeatures, 'width' | 'height' | 'histogram'>,
+  positive: ReferenceFeatures,
+  negatives: readonly ReferenceFeatures[],
+): RejectionSimilarity | undefined {
+  if (!negatives.length) return undefined
+  const distanceTo = (sample: ReferenceFeatures) => {
+    const geometry = Math.min(1, Math.abs(Math.log(candidate.width / sample.width)) + Math.abs(Math.log(candidate.height / sample.height)))
+    return 0.75 * bhattacharyyaDistance(candidate.histogram, sample.histogram) + 0.25 * geometry
+  }
+  const positiveDistance = distanceTo(positive)
+  const negativeDistance = negatives.reduce((closest, sample) => Math.min(closest, distanceTo(sample)), Infinity)
+  return negativeDistance < 0.3 && positiveDistance - negativeDistance >= 0.06
+    ? { positiveDistance, negativeDistance } : undefined
 }
 
 export function rimBoundarySupport(cv: OpenCv, contour: CvMat, hull: CvMat, tolerance: number) {
@@ -116,6 +138,10 @@ export function boxIntersectionOverUnion(cv: OpenCv, first: OrientedBox, second:
   }
 }
 
+export function overlapsReviewedRejection(cv: OpenCv, box: OrientedBox, rejections: readonly ReviewedRejection[]) {
+  return rejections.some((rejection) => boxIntersectionOverUnion(cv, box, rejection.box) >= 0.35)
+}
+
 export function areaGroup(area: number, referenceArea: number, limits: MatchLimits = DIRECT_LIMITS): 'reject' | 'direct' | 'cluster' {
   const ratio = area / referenceArea
   if (ratio < Math.min(NOISE_AREA_RATIO, limits.minArea) || ratio > OVERSIZE_AREA_RATIO) return 'reject'
@@ -125,6 +151,15 @@ export function areaGroup(area: number, referenceArea: number, limits: MatchLimi
 
 export function isSporeMatch(q: number, distance: number, reference: Pick<ReferenceFeatures, 'q'>, limits: MatchLimits) {
   return distance < limits.maxDistance && Math.abs(q - reference.q) <= reference.q * limits.qTolerance
+}
+
+function polygonPerimeter(points: readonly GeometryPoint[]) {
+  let length = 0
+  for (let index = 0; index < points.length; index += 1) {
+    const next = points[(index + 1) % points.length]
+    length += Math.hypot(next.x - points[index].x, next.y - points[index].y)
+  }
+  return length
 }
 
 function rotatedRectBox(cv: OpenCv, rect: RotatedRect): OrientedBox {
@@ -535,12 +570,14 @@ export function matchSporePixels(cv: OpenCv, source: CvMat, reference: Reference
   const blurred = new cv.Mat()
   const otsuBinary = new cv.Mat()
   const edges = new cv.Mat()
+  const rawShapeEdges = new cv.Mat()
   const adaptive = new cv.Mat()
   const hierarchy = new cv.Mat()
   const kernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(3, 3))
   const matches: SporeMatch[] = []
   const rejectedOutlines: GeometryPoint[][] = []
   const pipelineMatches: SporeMatch[][] = []
+  const negativeExamples = preprocessing.rejections?.map((rejection) => rejection.features) ?? []
   const overlapsKnownSpore = (box: OrientedBox) => overlapsReference(box, referenceBox, scale)
     || preprocessing.referenceBoxes?.some((knownBox) => overlapsReference(box, knownBox, scale)) === true
   let candidates = 0
@@ -568,7 +605,7 @@ export function matchSporePixels(cv: OpenCv, source: CvMat, reference: Reference
         else if (details.reason?.startsWith('area')) activePipeline.areaRejected += 1
         else if (details.reason === 'histogram') activePipeline.appearanceRejected += 1
         else if (details.reason === 'aspectRatio') activePipeline.shapeRejected += 1
-        else if (details.reason === 'zeroHeight' || details.reason === 'referenceOverlap' || details.reason === 'referenceDimensions') activePipeline.geometryRejected += 1
+        else if (details.reason === 'zeroHeight' || details.reason === 'referenceOverlap' || details.reason === 'referenceDimensions' || details.reason === 'reviewedRejection') activePipeline.geometryRejected += 1
         else activePipeline.splitRejected += 1
       }
     }
@@ -596,12 +633,19 @@ export function matchSporePixels(cv: OpenCv, source: CvMat, reference: Reference
       return false
     }
     const sourceBox = { ...box, centerX: box.centerX / scale, centerY: box.centerY / scale, width: box.width / scale, height: box.height / scale }
+    if (overlapsReviewedRejection(cv, sourceBox, preprocessing.rejections ?? [])) {
+      trace(contour, 'rejected', kind, { reason: 'reviewedRejection' })
+      rejectOutline(contour)
+      return false
+    }
     if (recovery && (targetList.some((match) => boxIntersectionOverUnion(cv, sourceBox, match) >= 0.5) || matches.some((match) => boxIntersectionOverUnion(cv, sourceBox, match) >= 0.5))) return false
     const patch = extractPatch(cv, gray, box)
     let distance: number
     let relativeDistance: number | undefined
+    let rejectionSimilarity: RejectionSimilarity | undefined
     try {
       const histogram = analyzeReferencePatch(cv, patch).histogram
+      rejectionSimilarity = rejectionProfileSimilarity({ ...sourceBox, histogram }, reference, negativeExamples)
       distance = bhattacharyyaDistance(histogram, reference.histogram)
       if (relativeReference && distance >= DIRECT_LIMITS.maxDistance) {
         const relative = normalizeContrastHistogram(histogram)
@@ -633,6 +677,7 @@ export function matchSporePixels(cv: OpenCv, source: CvMat, reference: Reference
       q,
       distance,
       ...(relativeDistance === undefined ? {} : { relativeDistance }),
+      ...(rejectionSimilarity ? { rejectionSimilarity } : {}),
       source: kind,
       id: `match-${targetList.length + 1}`,
       outline: outlineOf(contour),
@@ -678,6 +723,7 @@ export function matchSporePixels(cv: OpenCv, source: CvMat, reference: Reference
 
     const otsu = cv.threshold(blurred, otsuBinary, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU)
     cv.Canny(blurred, edges, otsu * 0.5, otsu)
+    if (tuning?.completeFromShape) edges.copyTo(rawShapeEdges)
 
     if (useEnsemble) {
       pipelineMasks = buildEnsembleMasks(cv, baseGray, blurred, edges, reference, scale, tuning?.sensitivity)
@@ -936,6 +982,61 @@ export function matchSporePixels(cv: OpenCv, source: CvMat, reference: Reference
         rimContours.delete()
       }
     }
+
+    const shapeTemplate = tuning?.completeFromShape
+      ? buildShapeTemplate(reference.sampleOutlines?.length ? reference.sampleOutlines : [reference.outline])
+      : undefined
+    if (shapeTemplate) {
+      const shapeEdges = new cv.Mat()
+      const shapeContours = new cv.MatVector()
+      try {
+        cv.morphologyEx(edges, shapeEdges, cv.MORPH_CLOSE, kernel)
+        cv.findContours(shapeEdges, shapeContours, hierarchy, cv.RETR_LIST, cv.CHAIN_APPROX_SIMPLE)
+        const shortSide = Math.min(reference.width, reference.height) * scale
+        const targetPerimeter = shapeTemplate.perimeter * scale
+        const polygons: { points: GeometryPoint[]; length: number }[] = []
+        for (let index = 0; index < shapeContours.size(); index += 1) {
+          const contour = shapeContours.get(index)
+          try {
+            const points: GeometryPoint[] = []
+            for (let point = 0; point < contour.data32S.length; point += 2) points.push({ x: contour.data32S[point], y: contour.data32S[point + 1] })
+            if (points.length >= 8) polygons.push({ points, length: polygonPerimeter(points) })
+          } finally {
+            contour.delete()
+          }
+        }
+        // Fitting is the expensive part, so only the contours closest to a spore's perimeter are tried.
+        polygons.sort((first, second) => Math.abs(first.length - targetPerimeter) - Math.abs(second.length - targetPerimeter))
+        const fits: ShapeFit[] = []
+        const fitOptions = {
+          scale, shortSide,
+          minScale: Math.max(0.8, 1 - dimensionTolerance),
+          maxScale: Math.min(1.25, 1 + dimensionTolerance),
+        }
+        for (const polygon of polygons.slice(0, 250)) {
+          const fit = fitShapeTemplate(shapeTemplate, polygon.points, fitOptions)
+          if (fit && isShapeFitAccepted(fit, shapeTemplate)) fits.push(fit)
+        }
+        fits.push(...searchShapeEdges(shapeTemplate, rawShapeEdges.data, source.cols, source.rows, fitOptions))
+        fits.sort((first, second) => second.coverage * second.precision - first.coverage * first.precision)
+        const shapeLimits = { ...directLimits, maxDistance: Math.max(directLimits.maxDistance, 0.4), qTolerance: Math.max(directLimits.qTolerance, 0.3) }
+        for (const fit of fits) {
+          if (fit.points.some((point) => point.x <= 0 || point.y <= 0 || point.x >= source.cols - 1 || point.y >= source.rows - 1)) continue
+          const completed = cv.matFromArray(fit.points.length, 1, cv.CV_32SC2, fit.points.flatMap((point) => [Math.round(point.x - 0.5), Math.round(point.y - 0.5)]))
+          try {
+            if (evaluateInto(matches, completed, shapeLimits, 'direct', 'shape')) {
+              candidates += 1
+              directCandidates += 1
+            }
+          } finally {
+            completed.delete()
+          }
+        }
+      } finally {
+        shapeContours.delete()
+        shapeEdges.delete()
+      }
+    }
   } finally {
     for (const mask of pipelineMasks) mask.delete()
     corrected?.delete()
@@ -943,10 +1044,12 @@ export function matchSporePixels(cv: OpenCv, source: CvMat, reference: Reference
     blurred.delete()
     otsuBinary.delete()
     edges.delete()
+    rawShapeEdges.delete()
     adaptive.delete()
     hierarchy.delete()
     kernel.delete()
   }
 
+  matches.sort((first, second) => Number(Boolean(first.rejectionSimilarity)) - Number(Boolean(second.rejectionSimilarity)))
   return { matches, candidates, directCandidates, clusterCandidates, rejectedOutlines, ...(diagnostics ? { diagnostics } : {}) }
 }

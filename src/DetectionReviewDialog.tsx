@@ -2,11 +2,13 @@ import { useEffect, useRef, useState, type MouseEvent } from 'react'
 import { Trash2 } from 'lucide-react'
 import { boxBounds, boxCorners, type OrientedBox } from './boxGeometry'
 import type { Point } from './measurementCsv'
+import type { RejectionSimilarity } from './sporeMatching'
 
 export type DetectionReviewItem = OrientedBox & {
   id: string
-  recovery?: 'contrast' | 'rim' | 'relaxed'
+  recovery?: 'contrast' | 'rim' | 'relaxed' | 'shape'
   source?: 'direct' | 'watershed'
+  rejectionSimilarity?: RejectionSimilarity
 }
 
 type DetectionReviewDialogProps = {
@@ -18,7 +20,7 @@ type DetectionReviewDialogProps = {
   error?: string
   translate: (key: string, values?: Record<string, string | number>) => string
   formatDimensions: (box: OrientedBox) => string
-  onRemove: (id: string) => void
+  onRemove: (id: string) => Promise<boolean>
   onEdit: (detection: DetectionReviewItem) => void
   onCancel: () => void
   onAccept: () => void
@@ -114,10 +116,10 @@ export function DetectionReviewDialog({
     onEdit(detection)
   }
 
-  const handleRemove = (id: string, index: number) => {
+  const handleRemove = async (id: string, index: number) => {
     const next = detections[index + 1] ?? detections[index - 1]
+    if (!await onRemove(id)) return
     if (next) setSelectedId(next.id)
-    onRemove(id)
     window.requestAnimationFrame(() => {
       if (next) candidateEditRefs.current.get(next.id)?.focus()
       else closeButtonRef.current?.focus()
@@ -135,7 +137,7 @@ export function DetectionReviewDialog({
         <header className="detection-review-header">
           <div>
             <h2 id="detection-review-title">{t('Review detected spores')}</h2>
-            <p>{t('Click a spore image to resize or rotate its box. Delete false detections before accepting.')}</p>
+            <p>{t('Click a spore image to resize or rotate its box. Rejected detections stay excluded for this image until cleared.')}</p>
           </div>
           <button ref={closeButtonRef} className="box-editor-close" type="button" aria-label={t('Cancel review')} disabled={busy} onClick={onCancel}>×</button>
         </header>
@@ -178,6 +180,7 @@ export function DetectionReviewDialog({
                     <div className="detection-review-card-detail">
                       <strong>{labelFor(detection, index)}</strong>
                       <small>{formatDimensions(detection)}</small>
+                      {detection.rejectionSimilarity && <small className="rejection-profile-warning">{t('Similar to rejected examples · review carefully')}</small>}
                     </div>
                     <div className="detection-review-card-actions">
                       <button
@@ -186,10 +189,10 @@ export function DetectionReviewDialog({
                         disabled={busy}
                         aria-label={t('Remove {name}', { name: labelFor(detection, index) })}
                         title={t('Remove {name}', { name: labelFor(detection, index) })}
-                        onClick={() => handleRemove(detection.id, index)}
+                        onClick={() => void handleRemove(detection.id, index)}
                       >
                         <Trash2 size={15} aria-hidden="true" />
-                        {t('Delete')}
+                        {t(detection.id === 'reference-spore' ? 'Delete' : 'Reject')}
                       </button>
                     </div>
                   </article>

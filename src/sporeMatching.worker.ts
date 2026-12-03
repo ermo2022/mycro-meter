@@ -1,7 +1,7 @@
 /// <reference lib="webworker" />
 
 import { DEFAULT_CANDIDATE_PREPROCESSING, matchSporePixels, MAX_PROCESSING_SIDE } from './sporeMatching'
-import type { MatchingSettings } from './sporeMatching'
+import type { MatchingSettings, ReviewedRejection } from './sporeMatching'
 import type { ReferenceFeatures } from './referenceFeatures'
 import type { OrientedBox } from './boxGeometry'
 
@@ -12,12 +12,13 @@ type WorkerRequest = {
   referenceBox: OrientedBox
   referenceBoxes?: OrientedBox[]
   tuning: MatchingSettings
+  rejections?: ReviewedRejection[]
 }
 
 declare const self: DedicatedWorkerGlobalScope & { cv: OpenCv | Promise<OpenCv> }
 
 self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
-  const { image, reference, referenceBox, referenceBoxes, tuning } = event.data
+  const { image, reference, referenceBox, referenceBoxes, tuning, rejections } = event.data
   let cv: OpenCv
   try {
     cv = await self.cv
@@ -33,6 +34,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         ...DEFAULT_CANDIDATE_PREPROCESSING,
         tuning,
         referenceBoxes,
+        rejections,
       })
       self.postMessage({ result })
     } finally {

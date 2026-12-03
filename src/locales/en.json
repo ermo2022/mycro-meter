@@ -11,6 +11,12 @@
     "Size tolerance": "Size tolerance",
     "Contrast-relative matching": "Contrast-relative matching",
     "Recover incomplete rims": "Recover incomplete rims",
+    "Complete outlines from profile shape": "Complete outlines from profile shape",
+    "Reject": "Reject",
+    "Clear rejections ({count})": "Clear rejections ({count})",
+    "Kept only for this image. Similar candidates are flagged, not excluded.": "Kept only for this image. Similar candidates are flagged, not excluded.",
+    "Similar to rejected examples · review carefully": "Similar to rejected examples · review carefully",
+    "Click a spore image to resize or rotate its box. Rejected detections stay excluded for this image until cleared.": "Click a spore image to resize or rotate its box. Rejected detections stay excluded for this image until cleared.",
     "Multi-pipeline matching (slower)": "Multi-pipeline matching (slower)",
     "Detection progress": "Detection progress",
     "Minimum votes": "Minimum votes",
@@ -329,6 +335,9 @@
     "Measurements count": "measurements"
   },
   "statuses": {
+    "Rejections cleared · these objects can be detected again": "Rejections cleared · these objects can be detected again",
+    "Detection rejected · it will stay excluded for this image": "Detection rejected · it will stay excluded for this image",
+    "Could not remember rejected detection · try again": "Could not remember rejected detection · try again",
     "Open an image to begin": "Open an image to begin",
     "Click two points on a known scale bar": "Click two points on a known scale bar",
     "Tap near either end or drag it to adjust, then enter the distance": "Tap near either end or drag it to adjust, then enter the distance",

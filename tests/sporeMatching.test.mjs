@@ -32,8 +32,13 @@ const dependencies = (name) => {
   if (name === './boxGeometry') return geometryModule.exports
   if (name === './objectDetection') return { loadOpenCv: async () => detectionCv }
   if (name === './referenceFeatures') return referenceModule.exports
+  if (name === './outlineShape') return shapeModule.exports
   return {}
 }
+const shapeModule = { exports: {} }
+new Function('module', 'exports', ts.transpileModule(readFileSync(new URL('../src/outlineShape.ts', import.meta.url), 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+}).outputText)(shapeModule, shapeModule.exports)
 const referenceModule = { exports: {} }
 new Function('require', 'module', 'exports', ts.transpileModule(
   readFileSync(new URL('../src/referenceFeatures.ts', import.meta.url), 'utf8'), {
@@ -494,6 +499,10 @@ test('worker matching reads raw canvas pixels without DOM APIs and preserves det
       }))
       assert.ok(response.result.matches.some(match => Math.abs(match.centerX - 180.5) < 2))
       assert.equal(closed, 1, 'release transferred bitmap after matching')
+      const rejections = [{ box: { ...rect, centerX: 180.5 }, features: reference }]
+      await worker.onmessage({ data: { image: bitmap, reference, referenceBox: rect, tuning, rejections } })
+      assert.equal(response.error, undefined)
+      assert.equal(response.result.matches.length, 0, 'worker preserves rejected source-image locations')
     }
 
     let response
@@ -764,7 +773,7 @@ test('contrast-relative histograms match brightness shifts without changing the 
 
 test('initial and reset matching defaults use the reviewed Pluteus settings', () => {
   assert.deepEqual(module.exports.DEFAULT_MATCHING_SETTINGS, {
-    smoothing: 2, sensitivity: 5, sizeTolerance: 45, relativeContrast: true, recoverIncompleteRims: true, multiPipeline: false, minVotes: 2,
+    smoothing: 2, sensitivity: 5, sizeTolerance: 45, relativeContrast: true, recoverIncompleteRims: true, completeFromShape: true, multiPipeline: false, minVotes: 2,
   })
 })
 
@@ -848,6 +857,137 @@ test('incomplete-rim recovery retains the measured contour rather than replacing
     })
     assert.equal(oversizedRim.matches.length, 0)
     assert.ok(rejected.some(event => event.reason === 'referenceDimensions'))
+  } finally {
+    rgba.delete()
+  }
+})
+
+test('shape recovery finds disconnected edges even when no candidate contours are produced', () => {
+  const { rgba, rect, reference } = matchingFixture()
+  const edgeCv = new Proxy(cv, {
+    get(target, name) {
+      if (name === 'findContours') return () => {}
+      if (name === 'Canny') return (input, output) => {
+        input.copyTo(output)
+        output.data.fill(0)
+        for (const centerX of [60, 180]) {
+          for (let sector = 0; sector < 4; sector += 1) {
+            for (let sample = 0; sample < 100; sample += 1) {
+              const angle = sector * Math.PI / 2 + 0.15 + sample / 99 * (Math.PI / 2 - 0.35)
+              const x = Math.round(centerX + 24 * Math.cos(angle))
+              const y = Math.round(70 + 12 * Math.sin(angle))
+              output.data[y * output.cols + x] = 255
+            }
+          }
+        }
+      }
+      return target[name]
+    },
+  })
+  const options = { mask: 'edges', tuning: { smoothing: 2, sensitivity: 5, sizeTolerance: 30, completeFromShape: true } }
+  try {
+    const disabled = matchSporePixels(edgeCv, rgba, reference, rect, 1, undefined, {
+      ...options, tuning: { ...options.tuning, completeFromShape: false },
+    })
+    assert.equal(disabled.matches.length, 0)
+    const enabled = matchSporePixels(edgeCv, rgba, reference, rect, 1, undefined, options)
+    assert.equal(enabled.matches.length, 1, JSON.stringify(enabled))
+    assert.equal(enabled.matches[0].recovery, 'shape')
+    assert.ok(Math.abs(enabled.matches[0].centerX - 180.5) < 3)
+    assert.ok(Math.abs(enabled.matches[0].width - 48) < 4)
+    assert.ok(Math.abs(enabled.matches[0].height - 24) < 4)
+    const known = matchSporePixels(edgeCv, rgba, reference, rect, 1, undefined, {
+      ...options, referenceBoxes: [{ ...rect, centerX: 180.5 }],
+    })
+    assert.equal(known.matches.length, 0)
+  } finally {
+    rgba.delete()
+  }
+})
+
+test('shape edge search does not duplicate normally accepted spores', () => {
+  const { rgba, rect, reference } = matchingFixture()
+  try {
+    const options = { ...DEFAULT_CANDIDATE_PREPROCESSING, tuning: { ...module.exports.DEFAULT_MATCHING_SETTINGS, completeFromShape: false } }
+    const baseline = matchSporePixels(cv, rgba, reference, rect, 1, undefined, options)
+    assert.equal(baseline.matches.length, 1)
+    const result = matchSporePixels(cv, rgba, reference, rect, 1, undefined, {
+      ...options, tuning: { ...options.tuning, completeFromShape: true },
+    })
+    assert.equal(result.matches.length, 1)
+    assert.deepEqual(result.matches, baseline.matches)
+  } finally {
+    rgba.delete()
+  }
+})
+
+test('reviewed rejections stay excluded across settings changes and clearing restores detection', () => {
+  const { rgba, rect, reference } = matchingFixture()
+  const rejections = [{ box: { ...rect, centerX: 180.5 }, features: reference }]
+  try {
+    for (const multiPipeline of [false, true]) {
+      const tuning = { ...module.exports.DEFAULT_MATCHING_SETTINGS, multiPipeline }
+      const options = { ...DEFAULT_CANDIDATE_PREPROCESSING, tuning, rejections }
+      const trace = []
+      const rejected = matchSporePixels(cv, rgba, reference, rect, 1, event => trace.push(event), options)
+      assert.equal(rejected.matches.length, 0)
+      assert.ok(trace.some(event => event.reason === 'reviewedRejection'))
+      const cleared = matchSporePixels(cv, rgba, reference, rect, 1, undefined, { ...options, rejections: [] })
+      assert.ok(cleared.matches.some(match => Math.abs(match.centerX - 180.5) < 3))
+    }
+    const scaled = new cv.Mat()
+    try {
+      cv.resize(rgba, scaled, new cv.Size(120, 70), 0, 0, cv.INTER_AREA)
+      const result = matchSporePixels(cv, scaled, reference, rect, 0.5, undefined, {
+        ...DEFAULT_CANDIDATE_PREPROCESSING, tuning: module.exports.DEFAULT_MATCHING_SETTINGS, rejections,
+      })
+      assert.equal(result.matches.length, 0)
+    } finally {
+      scaled.delete()
+    }
+    assert.equal(module.exports.overlapsReviewedRejection(cv, { ...rect, centerX: 180.5, angle: 175, width: 50 }, rejections), true)
+    assert.equal(module.exports.overlapsReviewedRejection(cv, { ...rect, centerX: 240.5 }, rejections), false)
+  } finally {
+    rgba.delete()
+  }
+})
+
+test('negative profiles flag closer rejected appearances, not ties or unrelated examples', () => {
+  const positiveHistogram = new Array(256).fill(0)
+  positiveHistogram[40] = 1
+  const candidateHistogram = new Array(256).fill(0)
+  candidateHistogram[40] = 0.9
+  candidateHistogram[90] = 0.1
+  const positive = { width: 48, height: 24, histogram: positiveHistogram, area: 800, q: 2, outline: [], polarity: 'dark' }
+  const candidate = { ...positive, histogram: candidateHistogram }
+  const unrelated = { ...positive, histogram: positiveHistogram.map((_, bin) => bin === 220 ? 1 : 0) }
+  const score = module.exports.rejectionProfileSimilarity(candidate, positive, [unrelated, candidate])
+  assert.ok(score)
+  assert.equal(score.negativeDistance, 0)
+  assert.ok(score.positiveDistance >= 0.06)
+  assert.equal(module.exports.rejectionProfileSimilarity(candidate, candidate, [candidate]), undefined)
+  assert.equal(module.exports.rejectionProfileSimilarity(candidate, positive, [unrelated]), undefined)
+  assert.equal(module.exports.rejectionProfileSimilarity(candidate, positive, []), undefined)
+})
+
+test('negative-profile warnings retain matched candidates rather than rejecting them', () => {
+  const { rgba, rect, reference } = matchingFixture()
+  try {
+    const tuning = { ...module.exports.DEFAULT_MATCHING_SETTINGS }
+    const options = { ...DEFAULT_CANDIDATE_PREPROCESSING, tuning }
+    const initial = matchSporePixels(cv, rgba, reference, rect, 1, undefined, options)
+    assert.equal(initial.matches.length, 1)
+    const candidate = initial.matches[0]
+    const histogram = histogramForBox(rgba, candidate)
+    const positiveHistogram = histogram.map(value => value * 0.85)
+    positiveHistogram[150] += 0.15
+    const positive = { ...reference, histogram: positiveHistogram, width: candidate.width, height: candidate.height }
+    const negatives = [{ box: { ...rect, centerX: -200 }, features: { ...positive, histogram } }]
+    const baseline = matchSporePixels(cv, rgba, positive, rect, 1, undefined, options)
+    const flagged = matchSporePixels(cv, rgba, positive, rect, 1, undefined, { ...options, rejections: negatives })
+    assert.equal(flagged.matches.length, baseline.matches.length)
+    assert.ok(flagged.matches.length > 0)
+    assert.ok(flagged.matches.some(match => match.rejectionSimilarity), JSON.stringify(flagged.matches))
   } finally {
     rgba.delete()
   }

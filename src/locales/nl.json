@@ -11,6 +11,12 @@
     "Size tolerance": "Groottetolerantie",
     "Contrast-relative matching": "Contrastrelatieve herkenning",
     "Recover incomplete rims": "Onvolledige randen herstellen",
+    "Complete outlines from profile shape": "Contouren aanvullen met profielvorm",
+    "Reject": "Afwijzen",
+    "Clear rejections ({count})": "Afwijzingen wissen ({count})",
+    "Kept only for this image. Similar candidates are flagged, not excluded.": "Alleen voor deze afbeelding bewaard. Vergelijkbare kandidaten krijgen een waarschuwing en worden niet uitgesloten.",
+    "Similar to rejected examples · review carefully": "Lijkt op afgewezen voorbeelden · controleer zorgvuldig",
+    "Click a spore image to resize or rotate its box. Rejected detections stay excluded for this image until cleared.": "Klik op een sporenafbeelding om het kader te vergroten of te draaien. Afgewezen detecties blijven voor deze afbeelding uitgesloten totdat u de afwijzingen wist.",
     "Multi-pipeline matching (slower)": "Herkenning met meerdere methoden (trager)",
     "Detection progress": "Detectievoortgang",
     "Minimum votes": "Minimaal aantal stemmen",
@@ -329,6 +335,9 @@
     "Measurements count": "metingen"
   },
   "statuses": {
+    "Rejections cleared · these objects can be detected again": "Afwijzingen gewist · deze objecten kunnen opnieuw worden gedetecteerd",
+    "Detection rejected · it will stay excluded for this image": "Detectie afgewezen · blijft voor deze afbeelding uitgesloten",
+    "Could not remember rejected detection · try again": "Afgewezen detectie kon niet worden onthouden · probeer opnieuw",
     "Open an image to begin": "Open een afbeelding om te beginnen",
     "Click two points on a known scale bar": "Selecteer twee punten van een bekende schaalbalk",
     "Tap near either end or drag it to adjust, then enter the distance": "Tik naast een uiteinde of versleep het om aan te passen en voer daarna de afstand in",

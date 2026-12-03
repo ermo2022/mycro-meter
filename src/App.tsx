@@ -8,7 +8,7 @@ import { formatDeciles, formatMycologicalSummary, formatSummary, summarize, type
 import { DetectionReviewDialog, type DetectionReviewItem } from './DetectionReviewDialog'
 import { createDetectionPreview, detectCircularImage, detectClickedObject, loadOpenCv, type DetectionPreview, type DetectionRegion, type NoiseFilter } from './objectDetection'
 import { extractReferenceFeatures, LEARNED_REFERENCE_MINIMUM, learnReferenceFeatures, type ReferenceFeatures } from './referenceFeatures'
-import { boxIntersectionOverUnion, DEFAULT_MATCHING_SETTINGS, type MatchingSettings, type SporeMatchResult } from './sporeMatching'
+import { boxIntersectionOverUnion, DEFAULT_MATCHING_SETTINGS, overlapsReviewedRejection, type MatchingSettings, type ReviewedRejection, type SporeMatchResult } from './sporeMatching'
 import matchingWorkerUrl from './sporeMatching.worker.ts?worker&url'
 import openCvUrl from '../vendor/opencv.js?url'
 import { boxBounds, boxContainsPoint, boxCorners, boxHandles, constrainBoxToImage, longAxisFirst, normalizeOrientedBox, resizeOrientedBox, rotateOrientedBox, type BoxHandle, type OrientedBox } from './boxGeometry'
@@ -335,6 +335,10 @@ function App() {
   const [detectionReview, setDetectionReview] = useState<DetectionReviewItem[] | null>(null)
   const [detectionReviewError, setDetectionReviewError] = useState<string | null>(null)
   const [editingReviewId, setEditingReviewId] = useState<string | null>(null)
+  const [reviewRejections, setReviewRejections] = useState<ReviewedRejection[]>([])
+  const reviewRejectionsRef = useRef<ReviewedRejection[]>([])
+  const [rejectingDetection, setRejectingDetection] = useState(false)
+  const [rejectionReset, setRejectionReset] = useState(0)
   const [detectionUnit, setDetectionUnit] = useState<Unit>('µm')
   const [minimumWidth, setMinimumWidth] = useState('3')
   const [minimumHeight, setMinimumHeight] = useState('3')
@@ -444,6 +448,7 @@ function App() {
                 referenceBox: referenceRect,
                 referenceBoxes: knownReferenceRects,
                 tuning: matchingSettings,
+                rejections: reviewRejectionsRef.current,
               },
             }, [bitmap])
           } catch (error) {
@@ -453,6 +458,9 @@ function App() {
           }
         })
         if (!isCurrent()) return
+        const cv = await loadOpenCv()
+        if (!isCurrent()) return
+        matches.matches = matches.matches.filter((match) => !overlapsReviewedRejection(cv, match, reviewRejectionsRef.current))
         setSporeReference((current) => current ? { ...current, features, matches } : null)
         const tentative = matches.matches.filter((match) => match.recovery).length
         setStatus(tentative ? `Found ${matches.matches.length - tentative} matches · ${tentative} tentative recoveries` : `Found ${matches.matches.length} matching spores`)
@@ -473,7 +481,7 @@ function App() {
       matchingWorkerRejectRef.current?.(new Error('Detection cancelled'))
       matchingWorkerRejectRef.current = null
     }
-  }, [referenceRect, referenceSamples, knownReferenceRects, matchingSettings, imageUrl])
+  }, [referenceRect, referenceSamples, knownReferenceRects, matchingSettings, imageUrl, rejectionReset])
   const interactionRef = useRef({ tool, calibration })
   interactionRef.current = { tool, calibration }
   const detectionPixelsPerUnit = calibration
@@ -779,6 +787,7 @@ function App() {
       }
 
       resetAutoDetect()
+      resetReviewRejections()
       measurementGestureRef.current = null
       imageRef.current = image
       autoCircularCropAppliedRef.current = false
@@ -911,6 +920,7 @@ function App() {
   const unloadImage = () => {
     imageLoadEpochRef.current += 1
     resetAutoDetect()
+    resetReviewRejections()
     setImageBlob(null)
     setProcessingOpen(false)
     setMobilePanel(null)
@@ -1005,6 +1015,7 @@ function App() {
     setDetectionReviewError(null)
     setEditingReviewId(null)
     setRecordingDetections(false)
+    setRejectingDetection(false)
     setIncludeTentativeMeasurements(false)
     setShowRejectedOutlines(false)
     setManualStart(null)
@@ -1356,8 +1367,56 @@ function App() {
     setDetectionReviewError(null)
   }
 
+  const resetReviewRejections = () => {
+    reviewRejectionsRef.current = []
+    setReviewRejections([])
+  }
+
+  const clearReviewRejections = () => {
+    resetReviewRejections()
+    setRejectionReset((current) => current + 1)
+    setStatus('Rejections cleared · these objects can be detected again')
+  }
+
+  const rejectReviewedDetection = async (id: string) => {
+    if (recordingDetections || rejectingDetection) return false
+    const detection = detectionReview?.find((item) => item.id === id)
+    const image = imageRef.current
+    const token = referenceTokenRef.current
+    if (!detection || !image) return false
+    setDetectionReviewError(null)
+    if (id === 'reference-spore') {
+      setDetectionReview((current) => current?.filter((item) => item.id !== id) ?? null)
+      return true
+    }
+    setRejectingDetection(true)
+    try {
+      const features = await extractReferenceFeatures(image, detection, matchingSettings.smoothing, matchingSettings.sensitivity)
+      const cv = await loadOpenCv()
+      if (imageRef.current !== image || referenceTokenRef.current !== token) return false
+      const updated = [...reviewRejectionsRef.current, { box: { ...detection }, features }]
+      reviewRejectionsRef.current = updated
+      setReviewRejections(updated)
+      setDetectionReview((current) => current?.filter((item) => !overlapsReviewedRejection(cv, item, updated)) ?? null)
+      setSporeReference((current) => current?.matches ? {
+        ...current,
+        matches: { ...current.matches, matches: current.matches.matches.filter((match) => !overlapsReviewedRejection(cv, match, updated)) },
+      } : current)
+      setStatus('Detection rejected · it will stay excluded for this image')
+      return true
+    } catch (error) {
+      if (imageRef.current === image && referenceTokenRef.current === token) {
+        console.error('Could not learn rejected detection', error)
+        setDetectionReviewError('Could not remember rejected detection · try again')
+      }
+      return false
+    } finally {
+      if (imageRef.current === image && referenceTokenRef.current === token) setRejectingDetection(false)
+    }
+  }
+
   const acceptReviewedDetections = async () => {
-    if (!calibration || matchingBusy || recordingDetections || !detectionReview?.length) return
+    if (!calibration || matchingBusy || recordingDetections || rejectingDetection || !detectionReview?.length) return
     const image = imageRef.current
     const token = referenceTokenRef.current
     if (!image) return
@@ -1705,6 +1764,10 @@ function App() {
     : []
   const tentativeRecoveryControl = <label><input type="checkbox" checked={includeTentativeMeasurements} onChange={(event) => setIncludeTentativeMeasurements(event.target.checked)} />{sporeReference?.matches ? t('Include tentative recoveries ({count})', { count: tentativeMatchCount }) : t('Include tentative recoveries')}</label>
   const reviewDetectionsButton = <button className="button" type="button" disabled={matchingBusy || recordingDetections || !exportableDetections.length || measurements.length >= MAX_IMAGE_RECORD_MEASUREMENTS} onClick={openDetectionReview}><Plus size={16} aria-hidden="true" />{sporeReference?.matches ? t('Review detections ({count})', { count: exportableDetections.length }) : t('Review detections')}</button>
+  const rejectionControls = reviewRejections.length > 0 && <div className="review-rejection-controls">
+    <button className="button button-small" type="button" disabled={rejectingDetection || recordingDetections || detectionReview !== null} onClick={clearReviewRejections}>{t('Clear rejections ({count})', { count: reviewRejections.length })}</button>
+    <small>{t('Kept only for this image. Similar candidates are flagged, not excluded.')}</small>
+  </div>
 
   return (
     <main className="app-shell" lang={language}>
@@ -1851,6 +1914,7 @@ function App() {
             {detectionMatchSummary}
             {tentativeRecoveryControl}
             {reviewDetectionsButton}
+            {rejectionControls}
           </div>}
           <footer className="image-footer">
             <span>{imageSize ? `${imageSize.x} × ${imageSize.y} px` : t('No image loaded')}</span>
@@ -1947,6 +2011,7 @@ function App() {
             <p className="auto-detect-profile-hint">{boxMeasurements.length >= LEARNED_REFERENCE_MINIMUM
               ? t(boxMeasurements.length === 1 ? 'Uses a profile from one reviewed measurement.' : 'Uses a learned profile from {count} reviewed measurements.', { count: boxMeasurements.length })
               : t('Measure a spore to create a profile, or select a reference manually.')}</p>
+            {rejectionControls}
             {boxMeasurements.length >= LEARNED_REFERENCE_MINIMUM && !selectingReference && <label className="multi-pipeline-control learned-multi-pipeline-control">
               <input type="checkbox" checked={!!matchingSettings.multiPipeline} onChange={(event) => setMatchingSettings((current) => ({ ...current, multiPipeline: event.target.checked }))} />
               <span>{t('Multi-pipeline matching (slower)')}</span>
@@ -2001,6 +2066,7 @@ function App() {
                 <div className="matching-options">
                   <label><input type="checkbox" checked={!!matchingSettings.relativeContrast} onChange={(event) => setMatchingSettings((current) => ({ ...current, relativeContrast: event.target.checked }))} />{t('Contrast-relative matching')}</label>
                   <label><input type="checkbox" checked={!!matchingSettings.recoverIncompleteRims} onChange={(event) => setMatchingSettings((current) => ({ ...current, recoverIncompleteRims: event.target.checked }))} />{t('Recover incomplete rims')}</label>
+                  <label><input type="checkbox" checked={!!matchingSettings.completeFromShape} onChange={(event) => setMatchingSettings((current) => ({ ...current, completeFromShape: event.target.checked }))} />{t('Complete outlines from profile shape')}</label>
                   {boxMeasurements.length < LEARNED_REFERENCE_MINIMUM && <label><input type="checkbox" checked={!!matchingSettings.multiPipeline} onChange={(event) => setMatchingSettings((current) => ({ ...current, multiPipeline: event.target.checked }))} />{t('Multi-pipeline matching (slower)')}</label>}
                 </div>
                 {matchingSettings.multiPipeline && <label className="detection-field">
@@ -2016,7 +2082,7 @@ function App() {
               {sporeReference.matches && <ul className="spore-match-summary">
                 <li><i className="is-direct" aria-hidden="true" />{t('Direct matches')}<strong>{sporeReference.matches.matches.filter((match) => match.source === 'direct' && !match.recovery).length} / {sporeReference.matches.directCandidates}</strong></li>
                 <li><i className="is-watershed" aria-hidden="true" />{t('Split from clusters')}<strong>{sporeReference.matches.matches.filter((match) => match.source === 'watershed' && !match.recovery).length} · {t('{count} clusters', { count: sporeReference.matches.clusterCandidates })}</strong></li>
-                {(matchingSettings.relativeContrast || matchingSettings.recoverIncompleteRims) && <li><i className="is-tentative" aria-hidden="true" />{t('Tentative recoveries')}<strong>{sporeReference.matches.matches.filter((match) => match.recovery).length}</strong></li>}
+                {(matchingSettings.relativeContrast || matchingSettings.recoverIncompleteRims || matchingSettings.completeFromShape) && <li><i className="is-tentative" aria-hidden="true" />{t('Tentative recoveries')}<strong>{sporeReference.matches.matches.filter((match) => match.recovery).length}</strong></li>}
               </ul>}
               {expertMode && matchingDiagnostics && <details className="matching-diagnostics">
                 <summary>{t('Pipeline diagnostics')}</summary>
@@ -2235,7 +2301,7 @@ function App() {
           image={imageRef.current}
           imageSize={imageSize}
           detections={detectionReview}
-          busy={recordingDetections}
+          busy={recordingDetections || rejectingDetection}
           editing={editingReviewId !== null}
           error={detectionReviewError ? translateStatus(detectionReviewError, locale) : undefined}
           translate={t}
@@ -2243,10 +2309,7 @@ function App() {
             const pixelsPerUnit = calibration?.pixelsPerUnit ?? 1
             return `${formatLength(box.width / pixelsPerUnit)} × ${formatLength(box.height / pixelsPerUnit)} ${calibration?.unit ?? 'px'}`
           }}
-          onRemove={(id) => {
-            setDetectionReviewError(null)
-            setDetectionReview((current) => current?.filter((detection) => detection.id !== id) ?? null)
-          }}
+          onRemove={rejectReviewedDetection}
           onEdit={(detection) => {
             setEditingReviewId(detection.id)
             setSelectingReference(false)
