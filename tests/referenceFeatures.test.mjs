@@ -39,7 +39,7 @@ test('reference area fills refraction holes in a dark spore', () => {
     const result = analyzeReferencePatch(cv, patch)
     assert.ok(Math.abs(result.area - Math.PI * 20 ** 2) < Math.PI * 20 ** 2 * 0.08, `area ${result.area}`)
     assert.ok(result.outline.length > 4)
-    assert.ok(Math.abs(result.histogram.reduce((total, value) => total + value, 0) - 1) < 1e-9)
+    assert.ok(Math.abs(result.histogram.reduce((total, value) => total + value, 0) - 1) < 1e-6)
     assert.equal(result.polarity, 'dark')
   } finally {
     patch.delete()

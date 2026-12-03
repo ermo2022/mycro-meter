@@ -92,10 +92,20 @@ export function analyzeReferencePatch(cv: OpenCv, gray: CvMat, smoothingSigma?: 
   try {
     cv.GaussianBlur(gray, blurred, new cv.Size(5, 5), 0, 0, cv.BORDER_REPLICATE)
 
-    const histogram = new Array<number>(256).fill(0)
-    for (const value of blurred.data) histogram[value] += 1
-    const total = blurred.rows * blurred.cols
-    for (let bin = 0; bin < histogram.length; bin += 1) histogram[bin] /= total
+    const images = new cv.MatVector()
+    const mask = new cv.Mat()
+    const nativeHistogram = new cv.Mat()
+    let histogram: number[]
+    try {
+      images.push_back(blurred)
+      cv.calcHist(images, [0], mask, nativeHistogram, [256], [0, 256])
+      cv.normalize(nativeHistogram, nativeHistogram, 1, 0, cv.NORM_L1)
+      histogram = Array.from(nativeHistogram.data32F)
+    } finally {
+      images.delete()
+      mask.delete()
+      nativeHistogram.delete()
+    }
 
     if (smoothingSigma === 0) gray.copyTo(body)
     else if (smoothingSigma !== undefined) cv.GaussianBlur(gray, body, new cv.Size(0, 0), Math.max(0.1, smoothingSigma), Math.max(0.1, smoothingSigma), cv.BORDER_REPLICATE)

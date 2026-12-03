@@ -22,6 +22,7 @@
     "FILLED",
     "FONT_HERSHEY_SIMPLEX",
     "GaussianBlur",
+    "HISTCMP_BHATTACHARYYA",
     "INTER_AREA",
     "INTER_LINEAR",
     "LINE_8",
@@ -31,6 +32,7 @@
     "MORPH_RECT",
     "Mat",
     "MatVector",
+    "NORM_L1",
     "Point",
     "RETR_CCOMP",
     "RETR_EXTERNAL",
@@ -48,6 +50,8 @@
     "bitwise_or",
     "boundingRect",
     "boxPoints",
+    "calcHist",
+    "compareHist",
     "connectedComponents",
     "contourArea",
     "convexHull",
@@ -68,6 +72,7 @@
     "minEnclosingCircle",
     "moments",
     "morphologyEx",
+    "normalize",
     "onRuntimeInitialized",
     "pointPolygonTest",
     "putText",
@@ -78,5 +83,5 @@
     "watershed"
   ],
   "buildFingerprint": "34f43e79abafa0873210f97d40962d65eb2a9adfe918f3f1d3683abb10eeafbd",
-  "binarySha256": "d74c00a31d1db86b39893448750d3ff814e475cdfd8fca96c171d8172f401054"
+  "binarySha256": "46582e5e0264686ba00e2573ced6d1ef8055a8d03b58eb3f4b0eb7ed225ba0fa"
 }

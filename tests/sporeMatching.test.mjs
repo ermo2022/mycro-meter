@@ -401,8 +401,8 @@ test('final boxes obey both reference-side limits, including rotated and downsca
 })
 
 test('bhattacharyyaDistance is 0 for identical and 1 for disjoint histograms', () => {
-  assert.equal(bhattacharyyaDistance([0.5, 0.5, 0], [0.5, 0.5, 0]), 0)
-  assert.equal(bhattacharyyaDistance([1, 0], [0, 1]), 1)
+  assert.equal(bhattacharyyaDistance(cv, [0.5, 0.5, 0], [0.5, 0.5, 0]), 0)
+  assert.equal(bhattacharyyaDistance(cv, [1, 0], [0, 1]), 1)
 })
 
 test('areaGroup applies hard filters and splits direct matches from clusters', () => {
@@ -763,7 +763,7 @@ test('contrast-relative histograms match brightness shifts without changing the 
   shifted[130] = 0.4
   shifted[190] = 0.3
   const original = [...histogram]
-  assert.ok(bhattacharyyaDistance(histogram, shifted) > 0.9)
+  assert.ok(bhattacharyyaDistance(cv, histogram, shifted) > 0.9)
   assert.deepEqual(normalizeContrastHistogram(histogram), normalizeContrastHistogram(shifted))
   assert.deepEqual(histogram, original)
   const flat = new Array(256).fill(0)
@@ -961,13 +961,13 @@ test('negative profiles flag closer rejected appearances, not ties or unrelated 
   const positive = { width: 48, height: 24, histogram: positiveHistogram, area: 800, q: 2, outline: [], polarity: 'dark' }
   const candidate = { ...positive, histogram: candidateHistogram }
   const unrelated = { ...positive, histogram: positiveHistogram.map((_, bin) => bin === 220 ? 1 : 0) }
-  const score = module.exports.rejectionProfileSimilarity(candidate, positive, [unrelated, candidate])
+  const score = module.exports.rejectionProfileSimilarity(cv, candidate, positive, [unrelated, candidate])
   assert.ok(score)
   assert.equal(score.negativeDistance, 0)
   assert.ok(score.positiveDistance >= 0.06)
-  assert.equal(module.exports.rejectionProfileSimilarity(candidate, candidate, [candidate]), undefined)
-  assert.equal(module.exports.rejectionProfileSimilarity(candidate, positive, [unrelated]), undefined)
-  assert.equal(module.exports.rejectionProfileSimilarity(candidate, positive, []), undefined)
+  assert.equal(module.exports.rejectionProfileSimilarity(cv, candidate, candidate, [candidate]), undefined)
+  assert.equal(module.exports.rejectionProfileSimilarity(cv, candidate, positive, [unrelated]), undefined)
+  assert.equal(module.exports.rejectionProfileSimilarity(cv, candidate, positive, []), undefined)
 })
 
 test('negative-profile warnings retain matched candidates rather than rejecting them', () => {

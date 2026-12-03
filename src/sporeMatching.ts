@@ -61,11 +61,19 @@ const OVERSIZE_AREA_RATIO = 4
 export const MAX_PROCESSING_SIDE = 3000
 export const MAX_NL_MEANS_SIDE = 3000
 
-/** Equivalent to cv.compareHist(HISTCMP_BHATTACHARYYA) for histograms that each sum to 1. */
-export function bhattacharyyaDistance(first: number[], second: number[]) {
-  let coefficient = 0
-  for (let bin = 0; bin < first.length; bin += 1) coefficient += Math.sqrt(first[bin] * second[bin])
-  return Math.sqrt(Math.max(0, 1 - coefficient))
+export function bhattacharyyaDistance(cv: OpenCv, first: number[], second: number[]) {
+  if (first.length !== second.length || first.length === 0) {
+    throw new Error('Histograms must have the same non-zero length')
+  }
+  const firstMat = cv.matFromArray(1, first.length, cv.CV_32F, first)
+  const secondMat = cv.matFromArray(1, second.length, cv.CV_32F, second)
+  try {
+    const distance = cv.compareHist(firstMat, secondMat, cv.HISTCMP_BHATTACHARYYA)
+    return distance < 1e-7 ? 0 : distance
+  } finally {
+    firstMat.delete()
+    secondMat.delete()
+  }
 }
 
 export function normalizeContrastHistogram(histogram: number[]) {
@@ -89,6 +97,7 @@ export function normalizeContrastHistogram(histogram: number[]) {
 
 /** Keep different kinds of rejected debris as separate examples rather than averaging them together. */
 export function rejectionProfileSimilarity(
+  cv: OpenCv,
   candidate: Pick<ReferenceFeatures, 'width' | 'height' | 'histogram'>,
   positive: ReferenceFeatures,
   negatives: readonly ReferenceFeatures[],
@@ -96,7 +105,7 @@ export function rejectionProfileSimilarity(
   if (!negatives.length) return undefined
   const distanceTo = (sample: ReferenceFeatures) => {
     const geometry = Math.min(1, Math.abs(Math.log(candidate.width / sample.width)) + Math.abs(Math.log(candidate.height / sample.height)))
-    return 0.75 * bhattacharyyaDistance(candidate.histogram, sample.histogram) + 0.25 * geometry
+    return 0.75 * bhattacharyyaDistance(cv, candidate.histogram, sample.histogram) + 0.25 * geometry
   }
   const positiveDistance = distanceTo(positive)
   const negativeDistance = negatives.reduce((closest, sample) => Math.min(closest, distanceTo(sample)), Infinity)
@@ -645,11 +654,11 @@ export function matchSporePixels(cv: OpenCv, source: CvMat, reference: Reference
     let rejectionSimilarity: RejectionSimilarity | undefined
     try {
       const histogram = analyzeReferencePatch(cv, patch).histogram
-      rejectionSimilarity = rejectionProfileSimilarity({ ...sourceBox, histogram }, reference, negativeExamples)
-      distance = bhattacharyyaDistance(histogram, reference.histogram)
+      rejectionSimilarity = rejectionProfileSimilarity(cv, { ...sourceBox, histogram }, reference, negativeExamples)
+      distance = bhattacharyyaDistance(cv, histogram, reference.histogram)
       if (relativeReference && distance >= DIRECT_LIMITS.maxDistance) {
         const relative = normalizeContrastHistogram(histogram)
-        if (relative.span >= Math.max(4, relativeReference.span * 0.3)) relativeDistance = bhattacharyyaDistance(relative.histogram, relativeReference.histogram)
+        if (relative.span >= Math.max(4, relativeReference.span * 0.3)) relativeDistance = bhattacharyyaDistance(cv, relative.histogram, relativeReference.histogram)
       }
     } finally {
       patch.delete()

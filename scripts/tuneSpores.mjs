@@ -268,7 +268,7 @@ export async function analyzeDataset(sets, { baseline = true, stages = false, pr
             pairs.push({
               referenceId: reference.id, targetId: target.id,
               qDeviation: Math.abs(target.features.q - reference.features.q) / reference.features.q,
-              distance: matching.bhattacharyyaDistance(reference.features.histogram, target.features.histogram),
+              distance: matching.bhattacharyyaDistance(cv, reference.features.histogram, target.features.histogram),
               areaRatio: reference.features.area > 0 && target.features.area > 0 ? target.features.area / reference.features.area : null,
               boxAreaRatio: target.box.width * target.box.height / (reference.box.width * reference.box.height),
             })
