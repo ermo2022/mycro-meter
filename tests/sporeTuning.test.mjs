@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import { fileURLToPath } from 'node:url'
 import { PNG } from 'pngjs'
-import { analyzeDataset, associateBoxes, boxIou, comparePreprocessing, loadDataset, quantile, reportMarkdown } from '../scripts/tuneSpores.mjs'
+import { analyzeDataset, analyzeReviewRegression, assertReviewRegression, associateBoxes, boxIou, comparePreprocessing, loadDataset, quantile, reportMarkdown, reviewRegressionBaseline } from '../scripts/tuneSpores.mjs'
 
 const cv = await createRequire(import.meta.url)('../vendor/opencv.js')
 const box = { centerX: 60.5, centerY: 70.5, width: 48, height: 24, angle: 0 }
@@ -87,6 +89,106 @@ test('offline analysis uses shared matcher and excludes the selected reference f
     assert.deepEqual(variant.report.currentLimits, report.currentLimits)
     assert.ok(variant.summary.recall >= 0 && variant.summary.recall <= 1)
     assert.deepEqual(variant.report.images[0].positives, report.images[0].positives)
+  }
+})
+
+test('review regression tries every spore as the first reference and applies iterative review', async () => {
+  const width = 240
+  const height = 140
+  const data = new Uint8Array(width * height * 4)
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const inside = [60, 180].some(centerX => ((x - centerX) / 24) ** 2 + ((y - 70) / 12) ** 2 <= 1)
+      const offset = (y * width + x) * 4
+      data.fill(inside ? 40 : 220, offset, offset + 3)
+      data[offset + 3] = 255
+    }
+  }
+  const sets = [{ name: 'Synthetic', path: 'synthetic', items: [{
+    path: 'synthetic/items/item_001', imageName: 'synthetic.png', png: { width, height, data },
+    boxes: [{ id: 1, box }, { id: 2, box: { ...box, centerX: 180.5 } }],
+  }] }]
+
+  const messages = []
+  const report = await analyzeReviewRegression(sets, { progress: message => messages.push(message) })
+  assert.equal(report.summary.trials, 2)
+  assert.deepEqual(report.images[0].trials.map(trial => trial.referenceId), [1, 2])
+  assert.ok(messages.some(message => /Extracting features for 2 marked spores/.test(message)))
+  for (const trial of report.images[0].trials) {
+    const reference = `Reference ${trial.referenceId}/2 (id ${trial.referenceId})`
+    assert.ok(messages.some(message => message.includes(`${reference}: starting`)))
+    assert.equal(messages.filter(message => message.includes(reference) && message.endsWith('detecting...')).length, trial.passes.length)
+    assert.ok(messages.some(message => message.includes(`${reference}: complete, 2/2 confirmed`)))
+    assert.deepEqual(trial.missedIds, [])
+    assert.deepEqual(trial.confirmedIds.sort(), [1, 2])
+    assert.ok(trial.passes.some(pass => pass.phase === 'tentative'))
+    assert.equal(trial.passes.at(-1).accepted.length, 0)
+    assert.equal(trial.passes.at(-1).rejected, 0)
+  }
+  const baseline = reviewRegressionBaseline(report)
+  assert.doesNotThrow(() => assertReviewRegression(report, baseline))
+  baseline.images[report.images[0].path].trials[1].minimumRecovered += 1
+  assert.throws(() => assertReviewRegression(report, baseline), /recovered 2/)
+})
+
+test('regression CLI uses its own dataset and accepts one or more sets', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'spore-regression-'))
+  const script = fileURLToPath(new URL('../scripts/tuneSpores.mjs', import.meta.url))
+  const createSet = (parent, name, measurements = [{ id: 1, kind: 'box', rect: box }]) => {
+    const setDirectory = join(directory, parent, name)
+    const itemDirectory = join(setDirectory, 'items', 'item_001')
+    mkdirSync(itemDirectory, { recursive: true })
+    const png = new PNG({ width: 240, height: 140 })
+    for (let y = 0; y < png.height; y += 1) {
+      for (let x = 0; x < png.width; x += 1) {
+        const inside = ((x - 60) / 24) ** 2 + ((y - 70) / 12) ** 2 <= 1
+        const offset = (y * png.width + x) * 4
+        png.data.fill(inside ? 40 : 220, offset, offset + 3)
+        png.data[offset + 3] = 255
+      }
+    }
+    writeFileSync(join(setDirectory, 'project_manifest.json'), JSON.stringify({ format: 'mycrometer', version: 1, kind: 'set', name, items: [{ path: 'items/item_001' }] }))
+    writeFileSync(join(itemDirectory, 'metadata.json'), JSON.stringify({ imageName: `${name}.png`, imageWidth: png.width, imageHeight: png.height, measurements }))
+    writeFileSync(join(itemDirectory, 'image.png'), PNG.sync.write(png))
+  }
+  const run = (...args) => spawnSync(process.execPath, [script, ...args], { cwd: directory, encoding: 'utf8' })
+  const successful = (...args) => {
+    const result = run(...args)
+    assert.equal(result.status, 0, result.stderr)
+    return result
+  }
+  try {
+    createSet('regression-testsets', 'first')
+    createSet('measurements', 'tuning-only')
+    const initial = successful('--review-regression', '--update-regression-baseline')
+    assert.match(initial.stderr, /Reference 1\/1 \(id 1\), pass 1 \(manual reference\): detecting/)
+    assert.match(initial.stderr, /Reference 1\/1 \(id 1\): complete/)
+    let report = JSON.parse(readFileSync(join(directory, 'tuning-results', 'review-regression.json'), 'utf8'))
+    assert.deepEqual(report.images.map(image => image.set), ['first'])
+    successful('--review-regression')
+
+    createSet('regression-testsets', 'second')
+    const mismatch = run('--review-regression')
+    assert.notEqual(mismatch.status, 0)
+    assert.match(mismatch.stderr, /Changed regression images/)
+    successful('--review-regression', '--update-regression-baseline')
+    successful('--review-regression')
+    report = JSON.parse(readFileSync(join(directory, 'tuning-results', 'review-regression.json'), 'utf8'))
+    assert.deepEqual(report.images.map(image => image.set), ['first', 'second'])
+
+    successful('--review-regression', '--input', 'measurements', '--regression-baseline', 'other-baseline.json', '--update-regression-baseline')
+    report = JSON.parse(readFileSync(join(directory, 'tuning-results', 'review-regression.json'), 'utf8'))
+    assert.deepEqual(report.images.map(image => image.set), ['tuning-only'])
+    successful('--features-only')
+    const tuningReport = JSON.parse(readFileSync(join(directory, 'tuning-results', 'report.json'), 'utf8'))
+    assert.deepEqual(tuningReport.images.map(image => image.set), ['tuning-only'])
+
+    createSet('regression-testsets', 'unmarked', [])
+    const unmarked = run('--review-regression', '--update-regression-baseline')
+    assert.notEqual(unmarked.status, 0)
+    assert.match(unmarked.stderr, /Regression image has no marked spores: unmarked/)
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
   }
 })
 

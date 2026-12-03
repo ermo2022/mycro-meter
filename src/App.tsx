@@ -7,7 +7,7 @@ import { ImageProcessingPanel, ProjectLibrary, SetAttachments, SummarySettingsDi
 import { formatDeciles, formatMycologicalSummary, formatSummary, summarize, type SummaryMethod, type SummarySettings } from './mycologicalSummary'
 import { DetectionReviewDialog, type DetectionReviewItem } from './DetectionReviewDialog'
 import { createDetectionPreview, detectCircularImage, detectClickedObject, loadOpenCv, type DetectionPreview, type DetectionRegion, type NoiseFilter } from './objectDetection'
-import { extractReferenceFeatures, LEARNED_REFERENCE_MINIMUM, learnReferenceFeatures, type ReferenceFeatures } from './referenceFeatures'
+import { extractReferenceFeatures, learnedReferenceBoxes, LEARNED_REFERENCE_MINIMUM, learnReferenceFeatures, type ReferenceFeatures } from './referenceFeatures'
 import { boxIntersectionOverUnion, DEFAULT_MATCHING_SETTINGS, overlapsReviewedRejection, type MatchingSettings, type ReviewedRejection, type SporeMatchResult } from './sporeMatching'
 import matchingWorkerUrl from './sporeMatching.worker.ts?worker&url'
 import openCvUrl from '../vendor/opencv.js?url'
@@ -210,28 +210,6 @@ function boxFromRegion(region: DetectionRegion): BoxRectangle {
     height: region.height,
     angle: 0,
   })
-}
-
-function medianNumber(values: number[]) {
-  const sorted = [...values].sort((first, second) => first - second)
-  const middle = Math.floor(sorted.length / 2)
-  return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2
-}
-
-function learnedReferenceBoxes(boxes: readonly BoxRectangle[], maximumSamples = 12) {
-  const normalized = boxes.map(longAxisFirst)
-  const width = medianNumber(normalized.map((box) => box.width))
-  const height = medianNumber(normalized.map((box) => box.height))
-  const ranked = [...normalized].sort((first, second) => {
-    const score = (box: BoxRectangle) =>
-      Math.abs(Math.log(box.width / width)) + Math.abs(Math.log(box.height / height))
-    return score(first) - score(second)
-  })
-  return {
-    knownRects: normalized,
-    sampleRects: ranked.slice(0, maximumSamples),
-    rect: { ...ranked[0], width, height },
-  }
 }
 
 function App() {

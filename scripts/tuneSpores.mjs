@@ -29,6 +29,7 @@ function sourceModule(name) {
 const geometry = sourceModule('boxGeometry')
 const referenceFeatures = sourceModule('referenceFeatures')
 const matching = sourceModule('sporeMatching')
+const regressionMatchingSettings = { ...matching.DEFAULT_MATCHING_SETTINGS, multiPipeline: false }
 
 export function loadDataset(input) {
   const sets = []
@@ -117,6 +118,280 @@ export function associateBoxes(cv, detections, labels, minimumIou = 0.5) {
   }
   detections.forEach((_, index) => assign(index, new Set()))
   return [...owners].map(([labelIndex, detectionIndex]) => ({ labelIndex, detectionIndex, iou: boxIou(cv, detections[detectionIndex], labels[labelIndex]) }))
+}
+
+function labelFeatures(cv, gray, positive, smoothing = 2, sensitivity = 5) {
+  const width = Math.max(1, Math.round(positive.box.width))
+  const height = Math.max(1, Math.round(positive.box.height))
+  const padding = Math.ceil(Math.max(4, Math.min(width, height) * 0.2))
+  const context = referenceFeatures.extractPatch(cv, gray, {
+    ...positive.box,
+    width: width + padding * 2,
+    height: height + padding * 2,
+  })
+  try {
+    const sigma = positive.box.height * smoothing / 100
+    const tight = context.roi(new cv.Rect(padding, padding, width, height))
+    let original
+    let analyzed
+    try {
+      original = referenceFeatures.analyzeReferencePatch(cv, tight, sigma)
+      analyzed = referenceFeatures.analyzeReferenceContext(cv, context, width, height, padding, sigma, sensitivity)
+    } finally {
+      tight.delete()
+    }
+    const radians = positive.box.angle * Math.PI / 180
+    const cosine = Math.cos(radians)
+    const sine = Math.sin(radians)
+    return {
+      ...analyzed,
+      histogram: original.histogram,
+      polarity: original.polarity,
+      outline: analyzed.outline.map(point => {
+        const offsetX = point.x + 0.5 - context.cols / 2
+        const offsetY = point.y + 0.5 - context.rows / 2
+        return {
+          x: positive.box.centerX + offsetX * cosine - offsetY * sine,
+          y: positive.box.centerY + offsetX * sine + offsetY * cosine,
+        }
+      }),
+      width: positive.box.width,
+      height: positive.box.height,
+      q: positive.box.width / positive.box.height,
+    }
+  } finally {
+    context.delete()
+  }
+}
+
+function candidateFeatures(cv, gray, box) {
+  return labelFeatures(cv, gray, { box })
+}
+
+function learnedProfile(cv, gray, confirmed) {
+  const normalized = confirmed.map(positive => geometry.longAxisFirst(positive.box))
+  const { rect, knownRects, sampleRects } = referenceFeatures.learnedReferenceBoxes(normalized)
+  const used = new Set()
+  const samples = sampleRects.map(rectangle => confirmed.find(positive => {
+    if (used.has(positive)) return false
+    const box = geometry.longAxisFirst(positive.box)
+    const values = [rectangle.centerX, rectangle.centerY, rectangle.width, rectangle.height, rectangle.angle]
+    if (![box.centerX, box.centerY, box.width, box.height, box.angle].every((value, index) => value === values[index])) return false
+    used.add(positive)
+    return true
+  })).filter(Boolean)
+  return {
+    box: rect,
+    knownBoxes: knownRects,
+    features: referenceFeatures.learnReferenceFeatures(samples.map(positive => positive.features ?? labelFeatures(cv, gray, positive))),
+  }
+}
+
+async function loadReviewImage(item) {
+  const cv = await require('../vendor/opencv.js')
+  const png = item.png ?? PNG.sync.read(readFileSync(item.imagePath))
+  if (item.imagePath && (png.width !== item.width || png.height !== item.height)) throw new Error(`Image dimensions disagree with metadata: ${item.path}`)
+  const source = cv.matFromArray(png.height, png.width, cv.CV_8UC4, png.data)
+  const gray = new cv.Mat()
+  const processing = new cv.Mat()
+  const scale = Math.min(1, matching.MAX_PROCESSING_SIDE / Math.max(png.width, png.height))
+  try {
+    cv.cvtColor(source, gray, cv.COLOR_RGBA2GRAY)
+    if (scale < 1) cv.resize(source, processing, new cv.Size(Math.round(png.width * scale), Math.round(png.height * scale)), 0, 0, cv.INTER_LINEAR)
+    return { cv, png, source, gray, processing, scale }
+  } catch (error) {
+    source.delete()
+    gray.delete()
+    processing.delete()
+    throw error
+  }
+}
+
+function reviewDetectionPass(cv, gray, source, positives, confirmed, rejections, includeTentative, manual = false, scale = 1) {
+  const profile = manual
+    ? { box: confirmed[0].box, knownBoxes: confirmed.map(positive => positive.box), features: confirmed[0].features }
+    : learnedProfile(cv, gray, confirmed)
+  const result = matching.matchSporePixels(cv, source, profile.features, profile.box, scale, undefined, {
+    ...matching.DEFAULT_CANDIDATE_PREPROCESSING,
+    tuning: regressionMatchingSettings,
+    referenceBoxes: profile.knownBoxes,
+    rejections,
+  })
+  const visible = result.matches.filter(match => includeTentative || !match.recovery)
+  const remaining = positives.filter(positive => !confirmed.some(item => item.id === positive.id))
+  const assignments = associateBoxes(cv, visible, remaining.map(positive => positive.box))
+  const accepted = assignments.map(assignment => remaining[assignment.labelIndex])
+  const acceptedDetections = new Set(assignments.map(assignment => assignment.detectionIndex))
+  const rejected = visible.filter((_, index) => !acceptedDetections.has(index))
+    .filter(box => !rejections.some(rejection => matching.boxIntersectionOverUnion(cv, box, rejection.box) >= 0.35))
+  return {
+    accepted,
+    rejected: rejected.map(box => ({ box, features: candidateFeatures(cv, gray, box) })),
+    proposed: visible.length,
+    tentativeProposed: visible.filter(match => match.recovery).length,
+    detected: result.matches.length,
+    profile,
+  }
+}
+
+export async function analyzeReviewRegression(sets, { maximumPasses = 40, progress = () => {} } = {}) {
+  const images = []
+  for (const set of sets) {
+    for (const item of set.items) {
+      if (!item.boxes.length) throw new Error(`Regression image has no marked spores: ${item.path}`)
+      progress(`${set.name}: ${item.imageName} (${item.boxes.length} manual-reference trials)`)
+      const loaded = await loadReviewImage(item)
+      try {
+        progress(`  Extracting features for ${item.boxes.length} marked spores...`)
+        const positives = item.boxes.map(positive => ({
+          ...positive,
+          box: geometry.longAxisFirst(positive.box),
+          features: labelFeatures(
+            loaded.cv,
+            loaded.gray,
+            positive,
+            regressionMatchingSettings.smoothing,
+            regressionMatchingSettings.sensitivity,
+          ),
+        }))
+        const trials = []
+        for (const [index, initial] of positives.entries()) {
+          const label = `  Reference ${index + 1}/${positives.length} (id ${initial.id})`
+          progress(`${label}: starting`)
+          const confirmed = [initial]
+          const rejections = []
+          const passes = []
+          const runPass = (includeTentative, manual = false, phase = includeTentative ? 'tentative' : 'direct') => {
+            const passLabel = `${label}, pass ${passes.length + 1} (${manual ? 'manual reference' : phase})`
+            progress(`${passLabel}: detecting...`)
+            const started = Date.now()
+            const outcome = reviewDetectionPass(
+              loaded.cv,
+              loaded.gray,
+              loaded.scale < 1 ? loaded.processing : loaded.source,
+              positives,
+              confirmed,
+              rejections,
+              includeTentative,
+              manual,
+              loaded.scale,
+            )
+            for (const positive of outcome.accepted) {
+              if (!confirmed.some(item => item.id === positive.id)) confirmed.push(positive)
+            }
+            rejections.push(...outcome.rejected)
+            passes.push({
+              phase,
+              includeTentative,
+              proposed: outcome.proposed,
+              tentativeProposed: outcome.tentativeProposed,
+              accepted: outcome.accepted.map(positive => positive.id),
+              rejected: outcome.rejected.length,
+              confirmed: confirmed.length,
+              rejectionExamples: rejections.length,
+            })
+            progress(`${passLabel}: ${outcome.accepted.length} accepted, ${outcome.rejected.length} rejected, ${confirmed.length}/${positives.length} confirmed (${((Date.now() - started) / 1000).toFixed(1)}s)`)
+            return outcome.accepted.length + outcome.rejected.length
+          }
+
+          runPass(false, true)
+          let directPasses = 1
+          while (directPasses < maximumPasses && runPass(false)) directPasses += 1
+          let alternatingPasses = 0
+          let changed = true
+          while (changed && alternatingPasses < maximumPasses) {
+            const tentativeChanges = runPass(true)
+            const directChanges = runPass(false)
+            changed = tentativeChanges + directChanges > 0
+            alternatingPasses += 2
+          }
+          if (directPasses >= maximumPasses || alternatingPasses >= maximumPasses) throw new Error(`Review simulation did not stabilize: ${item.path}, reference ${initial.id}`)
+          progress(`${label}: complete, ${confirmed.length}/${positives.length} confirmed in ${passes.length} passes`)
+          trials.push({
+            referenceId: initial.id,
+            confirmedIds: confirmed.map(positive => positive.id),
+            missedIds: positives.filter(positive => !confirmed.some(item => item.id === positive.id)).map(positive => positive.id),
+            recovered: confirmed.length,
+            recall: confirmed.length / positives.length,
+            rejectionExamples: rejections.length,
+            passes,
+          })
+        }
+        images.push({
+          set: set.path,
+          path: item.path,
+          imageName: item.imageName,
+          positives: positives.length,
+          trials,
+          minimumRecall: Math.min(...trials.map(trial => trial.recall)),
+          meanRecall: mean(trials.map(trial => trial.recall)),
+          maximumRejections: Math.max(...trials.map(trial => trial.rejectionExamples)),
+        })
+      } finally {
+        loaded.source.delete()
+        loaded.gray.delete()
+        loaded.processing.delete()
+      }
+    }
+  }
+  return {
+    version: 1,
+    methodology: {
+      references: 'Each verified spore is used once as the first manually selected reference.',
+      review: 'A proposal with rotated IoU >= 0.5 is accepted as the corresponding manually verified box; geometry always comes from the reviewed box, not the proposal.',
+      learning: 'After each accepted proposal, the detector reruns with the same medians and up-to-12 reviewed samples used by the browser learned profile.',
+      rejection: 'Unmatched visible proposals are learned as rejections and overlap the detector with IoU >= 0.35.',
+      recovery: 'Direct matching runs to stability, followed by alternating tentative-enabled and tentative-disabled runs to stability.',
+    },
+    summary: {
+      sets: sets.length,
+      images: images.length,
+      positives: images.reduce((sum, image) => sum + image.positives, 0),
+      trials: images.reduce((sum, image) => sum + image.trials.length, 0),
+      minimumRecall: images.length ? Math.min(...images.map(image => image.minimumRecall)) : null,
+      meanRecall: mean(images.map(image => image.meanRecall)),
+      maximumRejections: images.length ? Math.max(...images.map(image => image.maximumRejections)) : null,
+    },
+    images,
+  }
+}
+
+export function reviewRegressionBaseline(report) {
+  return {
+    version: 1,
+    images: Object.fromEntries(report.images.map(image => [image.path, {
+      trials: Object.fromEntries(image.trials.map(trial => [trial.referenceId, {
+        minimumRecovered: trial.recovered,
+        maximumRejections: trial.rejectionExamples,
+      }])),
+    }])),
+  }
+}
+
+export function assertReviewRegression(report, baseline) {
+  if (baseline?.version !== 1 || !baseline.images || typeof baseline.images !== 'object') throw new Error('Invalid detection regression baseline')
+  const expectedImages = Object.keys(baseline.images).sort()
+  const actualImages = report.images.map(image => image.path).sort()
+  assertSameKeys(actualImages, expectedImages, 'regression images')
+  for (const image of report.images) {
+    const expected = baseline.images[image.path]
+    const actualTrials = image.trials.map(trial => String(trial.referenceId)).sort()
+    const expectedTrials = Object.keys(expected.trials ?? {}).sort()
+    assertSameKeys(actualTrials, expectedTrials, `references in ${image.path}`)
+    for (const trial of image.trials) {
+      const threshold = expected.trials[trial.referenceId]
+      if (trial.recovered < threshold.minimumRecovered) {
+        throw new Error(`${image.path}, reference ${trial.referenceId}: recovered ${trial.recovered}; baseline requires ${threshold.minimumRecovered}`)
+      }
+      if (trial.rejectionExamples > threshold.maximumRejections) {
+        throw new Error(`${image.path}, reference ${trial.referenceId}: reviewed ${trial.rejectionExamples} false proposals; baseline allows ${threshold.maximumRejections}`)
+      }
+    }
+  }
+}
+
+function assertSameKeys(actual, expected, label) {
+  if (JSON.stringify(actual) !== JSON.stringify(expected)) throw new Error(`Changed ${label}: expected ${expected.join(', ')}; got ${actual.join(', ')}`)
 }
 
 function pairSummary(pairs) {
@@ -547,12 +822,42 @@ async function writeReviewSheets(sets, variants, output) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  const { values } = parseArgs({ options: { input: { type: 'string', default: 'measurements' }, output: { type: 'string', default: 'tuning-results' }, 'features-only': { type: 'boolean', default: false }, stages: { type: 'boolean', default: false }, 'compare-preprocessing': { type: 'boolean', default: false } } })
-  const input = resolve(values.input)
+  const { values } = parseArgs({ options: {
+    input: { type: 'string' },
+    output: { type: 'string', default: 'tuning-results' },
+    'features-only': { type: 'boolean', default: false },
+    stages: { type: 'boolean', default: false },
+    'compare-preprocessing': { type: 'boolean', default: false },
+    'review-regression': { type: 'boolean', default: false },
+    'update-regression-baseline': { type: 'boolean', default: false },
+    'regression-baseline': { type: 'string', default: 'detection-regression.json' },
+  } })
+  const input = resolve(values.input ?? (values['review-regression'] ? 'regression-testsets' : 'measurements'))
   const output = resolve(values.output)
   if (output === input || !relative(input, output).startsWith('..')) throw new Error('Output must be outside the input dataset')
   if (values.stages && values['features-only']) throw new Error('--stages requires the full baseline; omit --features-only')
-  if (values['compare-preprocessing']) {
+  if (values['review-regression'] && (values['compare-preprocessing'] || values.stages || values['features-only'])) {
+    throw new Error('--review-regression cannot be combined with tuning comparison options')
+  }
+  if (values['update-regression-baseline'] && !values['review-regression']) {
+    throw new Error('--update-regression-baseline requires --review-regression')
+  }
+  if (values['review-regression']) {
+    const sets = loadDataset(input)
+    const report = await analyzeReviewRegression(sets, { progress: message => console.error(message) })
+    const baselinePath = resolve(values['regression-baseline'])
+    mkdirSync(output, { recursive: true })
+    writeFileSync(join(output, 'review-regression.json'), `${JSON.stringify(report, null, 2)}\n`)
+    if (values['update-regression-baseline']) {
+      mkdirSync(dirname(baselinePath), { recursive: true })
+      writeFileSync(baselinePath, `${JSON.stringify(reviewRegressionBaseline(report), null, 2)}\n`)
+      console.log(`Updated ${baselinePath} (${report.summary.trials} manual-reference trials)`)
+    } else {
+      assertReviewRegression(report, JSON.parse(readFileSync(baselinePath, 'utf8')))
+      console.log(`Detection regression passed: ${report.summary.trials} trials; minimum recall ${(report.summary.minimumRecall * 100).toFixed(1)}%; maximum false proposals ${report.summary.maximumRejections}`)
+    }
+    console.log(`Report: ${join(output, 'review-regression.json')}`)
+  } else if (values['compare-preprocessing']) {
     if (values['features-only']) throw new Error('--compare-preprocessing requires the full baseline')
     const sets = loadDataset(input)
     const variants = await comparePreprocessing(sets, { stages: values.stages, progress: message => console.error(message) })

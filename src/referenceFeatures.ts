@@ -1,4 +1,4 @@
-import type { GeometryPoint, OrientedBox } from './boxGeometry'
+import { longAxisFirst, type GeometryPoint, type OrientedBox } from './boxGeometry'
 import { loadOpenCv } from './objectDetection'
 
 type OpenCv = typeof import('@techstark/opencv-js')
@@ -27,6 +27,23 @@ function median(values: number[]) {
   const sorted = [...values].sort((first, second) => first - second)
   const middle = Math.floor(sorted.length / 2)
   return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2
+}
+
+export function learnedReferenceBoxes(boxes: readonly OrientedBox[], maximumSamples = 12) {
+  if (!boxes.length) throw new Error('At least one spore is required for a learned reference')
+  const normalized = boxes.map(longAxisFirst)
+  const width = median(normalized.map((box) => box.width))
+  const height = median(normalized.map((box) => box.height))
+  const ranked = [...normalized].sort((first, second) => {
+    const score = (box: OrientedBox) =>
+      Math.abs(Math.log(box.width / width)) + Math.abs(Math.log(box.height / height))
+    return score(first) - score(second)
+  })
+  return {
+    knownRects: normalized,
+    sampleRects: ranked.slice(0, maximumSamples),
+    rect: { ...ranked[0], width, height },
+  }
 }
 
 export function learnReferenceFeatures(samples: readonly ReferenceFeatures[]): ReferenceFeatures {

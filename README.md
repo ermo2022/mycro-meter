@@ -177,6 +177,19 @@ Use `--compare-preprocessing --stages` to compare the original combined mask, ed
 
 The comparison reports recovered/lost annotation comparisons and additional unreviewed proposals relative to baseline. Review sheets show extra proposals, deduplicated approximately across references, with identifiers linked to JSON additions. Boxes overlapping known annotations are labelled separately from unmarked proposals. Unreviewed proposals are not necessarily false positives, and baseline detections also require review; these exports cannot certify precision without exhaustive region annotations or explicit true/false-positive review. Do not choose a preprocessing default solely by positive recall.
 
+### Detection Review Regression
+
+For a fully reviewed dataset, the regression runner simulates the browser workflow rather than measuring each reference only once. Multi-pipeline matching is always disabled; single-pipeline tentative recoveries remain enabled. Every marked spore is used once as the initial manual reference. It accepts proposals at rotated IoU 0.5 or better using the manually verified box, learns those boxes and repeated rejections, reruns direct matching until stable, and then alternates tentative-recovery enabled and disabled until stable.
+
+Extract any number of exported set ZIPs into `regression-testsets/<set-name>/`, preserving each set's manifest and item directories. Each image must contain at least one marked spore. Start with one set and add more later. Generate the initial baseline and review the resulting JSON:
+
+```sh
+npm run test:spore-regression -- --update-regression-baseline
+npm run test:spore-regression
+```
+
+The runner prints progress for each reference and detection pass, including elapsed time and reviewed counts. The default baseline path is `detection-regression.json`; use `--regression-baseline path/to/file.json` to override it. Use `--input path/to/sets` to override the regression dataset folder. The runner preserves manual box geometry for accepted detections and fails if a manual-reference trial recovers fewer marked spores or accumulates more false proposals than the baseline. The detailed report is written to `tuning-results/review-regression.json`. For reproducible checks, retain the test sets and baseline together. When adding or removing images or annotations, regenerate the baseline and review its changes: regeneration replaces all thresholds, including those for existing images.
+
 The positive-only percentiles are diagnostic, not recommended defaults: widening gates can admit debris, and unmatched detections cannot establish precision without review. Larger sets are valuable if they add independent images/specimens, species, lighting, magnifications, touching spores, and difficult or missed examples. Hold entire sets/specimens out of tuning rather than randomly splitting boxes from one image. To tune precision/recall or threshold/watershed parameters reliably, also review proposed detections as true/false positives or exhaustively mark designated regions. Adding more boxes from the same few images alone does not solve generalization.
 
 ## Install on a phone

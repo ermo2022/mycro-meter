@@ -1,0 +1,51 @@
+Mycrometer - Mycological overview
+Set: "set3"
+Images: 1
+Unit: µm (all dimensions converted using each image's saved calibration)
+
+Statistics use accepted box measurements only; distances are excluded.
+Set statistics pool individual boxes, not image averages.
+Length is the longer box axis; width is the shorter axis; Q = length / width.
+N = box count; Me = median length x median width; Qe = median Q.
+Percentiles use linear interpolation. SD is sample standard deviation (n - 1); SD n/a for N = 1.
+Full: includes N and observed extremes (parentheses for percentiles; square brackets for SD).
+Simplified: omits N and observed extremes. Values use up to 2 decimals, without trailing zeros.
+
+TOTAL SET
+Measurements: 21; boxes (N): 21; distances: 0
+
+10-90 percentiles
+Full: (5.96) 6.37–8.09 (8.33) × (3.17) 3.64–4.33 (5.08) µm, Q = (1.53) 1.67–2.09 (2.18); N = 21, Me = 7.28 × 3.83 µm; Qe = 1.85
+Simplified: 6.37–8.09 × 3.64–4.33 µm, Q = 1.67–2.09; Me = 7.28 × 3.83 µm; Qe = 1.85
+
+5-95 percentiles
+Full: (5.96) 6.33–8.3 (8.33) × (3.17) 3.57–4.34 (5.08) µm, Q = (1.53) 1.64–2.17 (2.18); N = 21, Me = 7.28 × 3.83 µm; Qe = 1.85
+Simplified: 6.33–8.3 × 3.57–4.34 µm, Q = 1.64–2.17; Me = 7.28 × 3.83 µm; Qe = 1.85
+
+Mean +/- 1 SD
+Full: (7.24 ± 0.75) [5.96–8.33] × (3.95 ± 0.4) [3.17–5.08] µm, Q = (1.84 ± 0.17) [1.53–2.18]; N = 21, Me = 7.28 × 3.83 µm; Qe = 1.85
+Simplified: (7.24 ± 0.75) × (3.95 ± 0.4) µm, Q = (1.84 ± 0.17); Me = 7.28 × 3.83 µm; Qe = 1.85
+
+Mean +/- 2 SD
+Full: (7.24 ± 1.49) [5.96–8.33] × (3.95 ± 0.8) [3.17–5.08] µm, Q = (1.84 ± 0.34) [1.53–2.18]; N = 21, Me = 7.28 × 3.83 µm; Qe = 1.85
+Simplified: (7.24 ± 1.49) × (3.95 ± 0.8) µm, Q = (1.84 ± 0.34); Me = 7.28 × 3.83 µm; Qe = 1.85
+
+IMAGE 1: "IMG_20261122_161947250_HDR-crop-crop-crop.png"
+Image ID: "966a6361-c4b1-453d-98ac-94ab3e7dc95f"
+Measurements: 21; boxes (N): 21; distances: 0
+
+10-90 percentiles
+Full: (5.96) 6.37–8.09 (8.33) × (3.17) 3.64–4.33 (5.08) µm, Q = (1.53) 1.67–2.09 (2.18); N = 21, Me = 7.28 × 3.83 µm; Qe = 1.85
+Simplified: 6.37–8.09 × 3.64–4.33 µm, Q = 1.67–2.09; Me = 7.28 × 3.83 µm; Qe = 1.85
+
+5-95 percentiles
+Full: (5.96) 6.33–8.3 (8.33) × (3.17) 3.57–4.34 (5.08) µm, Q = (1.53) 1.64–2.17 (2.18); N = 21, Me = 7.28 × 3.83 µm; Qe = 1.85
+Simplified: 6.33–8.3 × 3.57–4.34 µm, Q = 1.64–2.17; Me = 7.28 × 3.83 µm; Qe = 1.85
+
+Mean +/- 1 SD
+Full: (7.24 ± 0.75) [5.96–8.33] × (3.95 ± 0.4) [3.17–5.08] µm, Q = (1.84 ± 0.17) [1.53–2.18]; N = 21, Me = 7.28 × 3.83 µm; Qe = 1.85
+Simplified: (7.24 ± 0.75) × (3.95 ± 0.4) µm, Q = (1.84 ± 0.17); Me = 7.28 × 3.83 µm; Qe = 1.85
+
+Mean +/- 2 SD
+Full: (7.24 ± 1.49) [5.96–8.33] × (3.95 ± 0.8) [3.17–5.08] µm, Q = (1.84 ± 0.34) [1.53–2.18]; N = 21, Me = 7.28 × 3.83 µm; Qe = 1.85
+Simplified: (7.24 ± 1.49) × (3.95 ± 0.8) µm, Q = (1.84 ± 0.34); Me = 7.28 × 3.83 µm; Qe = 1.85

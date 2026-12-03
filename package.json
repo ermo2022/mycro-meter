@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "test": "node --test tests/*.test.mjs",
+    "test:spore-regression": "node scripts/tuneSpores.mjs --review-regression",
     "tune:spores": "node scripts/tuneSpores.mjs",
     "build": "node scripts/opencv-inventory.mjs && tsc -b && vite build",
     "build:opencv": "node scripts/build-opencv.mjs",
