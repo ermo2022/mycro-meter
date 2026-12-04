@@ -6,14 +6,28 @@ import { createImageRecord, deleteCalibrationPreset, deleteProject, deleteProjec
 import { ImageProcessingPanel, ProjectLibrary, SetAttachments, SummarySettingsDialog } from './WorkspaceDialogs'
 import { formatDeciles, formatMycologicalSummary, formatSummary, summarize, type SummaryMethod, type SummarySettings } from './mycologicalSummary'
 import { DetectionReviewDialog, type DetectionReviewItem } from './DetectionReviewDialog'
+import { confidenceRejections, detectionConfidence, setDimensionProfile } from './detectionConfidence'
+import { currentMobileDetectionStage, nextMobileDetectionStage, type MobileDetectionProgress } from './mobileDetection'
 import { createDetectionPreview, detectCircularImage, detectClickedObject, loadOpenCv, type DetectionPreview, type DetectionRegion, type NoiseFilter } from './objectDetection'
-import { extractReferenceFeatures, type ReferenceFeatures } from './referenceFeatures'
-import { boxIntersectionOverUnion, DEFAULT_MATCHING_SETTINGS, findMatchingSpores, type MatchingSettings, type SporeMatchResult } from './sporeMatching'
+import { extractReferenceFeatures, learnedReferenceBoxes, LEARNED_REFERENCE_MINIMUM, learnReferenceFeatures, type ReferenceFeatures } from './referenceFeatures'
+import { buildShapeTemplate, normalizedShapeProfile, outlineThumbnailPoints } from './outlineShape'
+import { buildAcceptedOutline, cacheOutline, measurementOutlineKey, outlineCacheKey } from './summaryOutline'
+import { boxIntersectionOverUnion, DEFAULT_MATCHING_SETTINGS, overlapsReviewedRejection, type MatchingSettings, type ReviewedRejection, type SporeMatchResult } from './sporeMatching'
+import matchingWorkerUrl from './sporeMatching.worker.ts?worker&url'
+import openCvUrl from '../vendor/opencv.js?url'
 import { boxBounds, boxContainsPoint, boxCorners, boxHandles, constrainBoxToImage, longAxisFirst, normalizeOrientedBox, resizeOrientedBox, rotateOrientedBox, type BoxHandle, type OrientedBox } from './boxGeometry'
 import { detectionsToMeasurements, imageRecordCsv, MAX_IMAGE_RECORD_CSV_BYTES, MAX_IMAGE_RECORD_IMAGE_PIXELS, MAX_IMAGE_RECORD_MEASUREMENTS, measurementSetBoxes, measurementSetCsv, parseImageRecordCsv, rawMeasurementsCsv, units, type Calibration, type ImageMeasurementData, type Measurement, type MeasurementSetImage, type Point, type Unit } from './measurementCsv'
 
 type BoxRectangle = OrientedBox
 type BoxEditorState = { objectId: string; measurementId: number | null; rect: BoxRectangle; nearby?: boolean }
+type SporeReferenceState = {
+  rect: BoxRectangle
+  source: 'manual' | 'learned'
+  features: ReferenceFeatures | null
+  matches: SporeMatchResult | null
+  sampleRects?: BoxRectangle[]
+  knownRects?: BoxRectangle[]
+}
 type EditorTransform = { cropX: number; cropY: number; cropWidth: number; cropHeight: number; scale: number; offsetX: number; offsetY: number }
 type EditorDrag = { handle: BoxHandle; rect: BoxRectangle; start: Point; offset: Point }
 type CalibrationDraft = { start: Point; end: Point }
@@ -85,6 +99,46 @@ function translateStatus(status: string, locale: LocaleData) {
   return status
 }
 const MAX_IMAGE_FILE_BYTES = 100 * 1024 * 1024
+
+async function setConfidenceShapeProfiles(
+  records: readonly StoredImageRecord[],
+  currentImageId: string,
+  settings: MatchingSettings,
+  isCurrent: () => boolean,
+) {
+  const sources = records.filter((record) => record.id !== currentImageId).map((record) => {
+    const boxes = record.metadata.measurements.flatMap((measurement) => measurement.kind === 'box' ? [measurement.rect] : [])
+    return { record, boxes: boxes.length ? learnedReferenceBoxes(boxes).sampleRects : [] }
+  }).filter((source) => source.boxes.length)
+  const selected: { record: StoredImageRecord; rect: BoxRectangle }[] = []
+  for (let index = 0; selected.length < 12 && sources.some((source) => index < source.boxes.length); index += 1) {
+    for (const source of sources) {
+      if (source.boxes[index]) selected.push({ record: source.record, rect: source.boxes[index] })
+      if (selected.length === 12) break
+    }
+  }
+  const profiles: number[][] = []
+  for (const source of sources) {
+    const boxes = selected.filter((item) => item.record.id === source.record.id)
+    if (!boxes.length || !isCurrent()) continue
+    const url = URL.createObjectURL(source.record.imageBlob)
+    try {
+      const image = new Image()
+      image.src = url
+      await image.decode()
+      for (const { rect } of boxes) {
+        if (!isCurrent()) break
+        const features = await extractReferenceFeatures(image, rect, settings.smoothing, settings.sensitivity)
+        const profile = normalizedShapeProfile(features.outline)
+        if (profile) profiles.push(profile)
+        await new Promise<void>((resolve) => window.setTimeout(resolve, 0))
+      }
+    } finally {
+      URL.revokeObjectURL(url)
+    }
+  }
+  return profiles
+}
 
 async function imageFileToUrl(file: File) {
   if (file.size > MAX_IMAGE_FILE_BYTES) throw new Error('Image file exceeds the 100 MiB limit')
@@ -214,7 +268,7 @@ function App() {
   const calibrationHandleRef = useRef<{ pointerId: number; key: 'start' | 'end' } | null>(null)
   const touchPointersRef = useRef(new Map<number, Point>())
   const pinchRef = useRef<{ distance: number; mid: Point; zoom: number; pan: Point } | null>(null)
-  const calibrationTapRef = useRef<{ pointerId: number; start: Point; point: Point } | null>(null)
+  const calibrationTapRef = useRef<{ pointerId: number; start: Point; point: Point; key?: 'start' | 'end' } | null>(null)
   const detectionEpochRef = useRef(0)
   const pointDetectionRef = useRef(false)
   const lastDetectionPointRef = useRef<Point | null>(null)
@@ -303,6 +357,10 @@ function App() {
   const [detectionReview, setDetectionReview] = useState<DetectionReviewItem[] | null>(null)
   const [detectionReviewError, setDetectionReviewError] = useState<string | null>(null)
   const [editingReviewId, setEditingReviewId] = useState<string | null>(null)
+  const [reviewRejections, setReviewRejections] = useState<ReviewedRejection[]>([])
+  const reviewRejectionsRef = useRef<ReviewedRejection[]>([])
+  const [rejectingDetection, setRejectingDetection] = useState(false)
+  const [rejectionReset, setRejectionReset] = useState(0)
   const [detectionUnit, setDetectionUnit] = useState<Unit>('µm')
   const [minimumWidth, setMinimumWidth] = useState('3')
   const [minimumHeight, setMinimumHeight] = useState('3')
@@ -316,13 +374,28 @@ function App() {
   const [previewOpen, setPreviewOpen] = useState(false)
   const [detecting, setDetecting] = useState(false)
   const [selectingReference, setSelectingReference] = useState(false)
-  const [sporeReference, setSporeReference] = useState<{ rect: BoxRectangle; features: ReferenceFeatures | null; matches: SporeMatchResult | null } | null>(null)
+  const [sporeReference, setSporeReference] = useState<SporeReferenceState | null>(null)
+  const [summaryOutline, setSummaryOutline] = useState<{ imageUrl: string; imageId: string; measurementKey: string; points: Point[] } | null>(null)
+  const [summaryOutlineStatus, setSummaryOutlineStatus] = useState<{ key: string; state: 'updating' | 'unavailable' | 'error' } | null>(null)
+  const summaryOutlineCacheRef = useRef<{ image: HTMLImageElement; values: Map<string, Point[]> } | null>(null)
   const [matchingSettings, setMatchingSettings] = useState<MatchingSettings>(DEFAULT_MATCHING_SETTINGS)
   const [matchingBusy, setMatchingBusy] = useState(false)
+  const [isMobile, setIsMobile] = useState(() => window.matchMedia('(max-width: 560px)').matches)
+  const [mobileDetectionProgress, setMobileDetectionProgress] = useState<MobileDetectionProgress | null>(null)
+  const [mobileDetectionResultsOpen, setMobileDetectionResultsOpen] = useState(false)
+  useEffect(() => {
+    const media = window.matchMedia('(max-width: 560px)')
+    const update = () => setIsMobile(media.matches)
+    media.addEventListener('change', update)
+    update()
+    return () => media.removeEventListener('change', update)
+  }, [])
   const [showRejectedOutlines, setShowRejectedOutlines] = useState(false)
   const [includeTentativeMeasurements, setIncludeTentativeMeasurements] = useState(false)
   const [recordingDetections, setRecordingDetections] = useState(false)
   const referenceTokenRef = useRef(0)
+  const matchingWorkerRef = useRef<Worker | null>(null)
+  const matchingWorkerRejectRef = useRef<((error: Error) => void) | null>(null)
   const [manualStart, setManualStart] = useState<Point | null>(null)
   const [manualDraft, setManualDraft] = useState<DetectionRegion | null>(null)
   const [dragOrigin, setDragOrigin] = useState<Point | null>(null)
@@ -334,14 +407,83 @@ function App() {
     values,
   )
   const referenceRect = sporeReference?.rect
+  const outlineMeasurementKey = useMemo(() => measurementOutlineKey(measurements), [measurements])
+  const outlineJobKey = JSON.stringify([imageUrl, imageId, outlineMeasurementKey, matchingSettings.smoothing, matchingSettings.sensitivity])
+  const outlineJobKeyRef = useRef(outlineJobKey)
+  outlineJobKeyRef.current = outlineJobKey
+  const currentSummaryOutline = summaryOutline?.imageUrl === imageUrl && summaryOutline.imageId === imageId &&
+    summaryOutline.measurementKey === outlineMeasurementKey
+    ? summaryOutline.points : undefined
+  const currentOutlineStatus = summaryOutlineStatus?.key === outlineJobKey ? summaryOutlineStatus.state : undefined
+  const summaryOutlinePending = outlineMeasurementKey !== '[]' && !currentSummaryOutline &&
+    currentOutlineStatus !== 'unavailable' && currentOutlineStatus !== 'error'
+  const referenceSamples = sporeReference?.sampleRects
+  const knownReferenceRects = sporeReference?.knownRects
+  const matchingDiagnostics = sporeReference?.matches?.diagnostics
+  const mobileDetectionStage = currentMobileDetectionStage(mobileDetectionProgress, {
+    imageUrl, imageId, measurements, rejections: reviewRejections, settings: matchingSettings, setSnapshots,
+  })
   const tentativeMatchCount = sporeReference?.matches?.matches.filter((match) => match.recovery).length ?? 0
   const directSplitMatchCount = (sporeReference?.matches?.matches.length ?? 0) - tentativeMatchCount
   const exportableDetections: DetectionReviewItem[] = sporeReference?.matches
     ? [
-        { ...sporeReference.rect, id: 'reference-spore' },
+        ...(sporeReference.source !== 'learned' ? [{ ...sporeReference.rect, id: 'reference-spore' }] : []),
         ...sporeReference.matches.matches.filter((match) => includeTentativeMeasurements || !match.recovery),
       ]
     : []
+  const confidenceSetProfile = useMemo(() => setDimensionProfile(
+    measurementSetBoxes(measurementSet.filter((entry) => entry.id !== imageId), setUnit),
+  ), [measurementSet, imageId, setUnit])
+  const scoredReview = useMemo(() => {
+    const reference = sporeReference?.features
+    if (!detectionReview || !reference || !calibration) return detectionReview
+    const pixelsPerUnit = calibration.pixelsPerUnit * micrometresPerUnit[setUnit] / micrometresPerUnit[calibration.unit]
+    const negatives = confidenceRejections(reviewRejections)
+    return detectionReview.map((detection) => detection.confidenceCandidate
+      ? { ...detection, confidence: detectionConfidence(detection.confidenceCandidate, reference, negatives, confidenceSetProfile, pixelsPerUnit) }
+      : detection)
+  }, [detectionReview, sporeReference?.features, calibration, setUnit, reviewRejections, confidenceSetProfile])
+  useEffect(() => {
+    const image = imageRef.current
+    if (!image || !imageUrl || !imageId) {
+      summaryOutlineCacheRef.current = null
+      setSummaryOutlineStatus(null)
+      return
+    }
+    const imageChanged = summaryOutlineCacheRef.current?.image !== image
+    if (imageChanged) summaryOutlineCacheRef.current = { image, values: new Map() }
+    const cache = summaryOutlineCacheRef.current!.values
+    if (imageChanged && currentSummaryOutline) {
+      setSummaryOutlineStatus(null)
+      return
+    }
+    const boxes = measurements.flatMap((measurement) => measurement.kind === 'box' ? [measurement.rect] : [])
+    if (!boxes.length) {
+      if (!imageChanged) setSummaryOutline(null)
+      setSummaryOutlineStatus(null)
+      return
+    }
+    let active = true
+    const isCurrent = () => active && imageRef.current === image && outlineJobKeyRef.current === outlineJobKey
+    setSummaryOutline(null)
+    setSummaryOutlineStatus({ key: outlineJobKey, state: 'updating' })
+    void buildAcceptedOutline(image, boxes, matchingSettings.smoothing, matchingSettings.sensitivity, cache, isCurrent)
+      .then((points) => {
+        if (!isCurrent() || points === undefined) return
+        if (points) {
+          setSummaryOutline({ imageUrl, imageId, measurementKey: outlineMeasurementKey, points })
+          setSummaryOutlineStatus(null)
+        } else {
+          setSummaryOutlineStatus({ key: outlineJobKey, state: 'unavailable' })
+        }
+      })
+      .catch((error: unknown) => {
+        if (!isCurrent()) return
+        console.error('Could not update spore shape', error)
+        setSummaryOutlineStatus({ key: outlineJobKey, state: 'error' })
+      })
+    return () => { active = false }
+  }, [imageUrl, imageId, outlineMeasurementKey, matchingSettings.smoothing, matchingSettings.sensitivity])
   useEffect(() => {
     const image = imageRef.current
     if (!referenceRect || !image) {
@@ -350,21 +492,106 @@ function App() {
     }
     const token = ++referenceTokenRef.current
     const isCurrent = () => referenceTokenRef.current === token && imageRef.current === image
+    const mobileMode = isMobile ? mobileDetectionStage === 'multi' ? 'multi' : 'default' : null
+    const detectionInputs = { imageUrl, imageId, measurements, rejections: reviewRejections, settings: matchingSettings, setSnapshots }
     setMatchingBusy(true)
-    setSporeReference({ rect: referenceRect, features: null, matches: null })
+    setSporeReference((current) => current ? { ...current, features: null, matches: null } : null)
     const timer = window.setTimeout(() => {
       void (async () => {
-        const features = await extractReferenceFeatures(image, referenceRect, matchingSettings.smoothing, matchingSettings.sensitivity)
+        const sampleRects = referenceSamples ?? [referenceRect]
+        const samples = await Promise.all(sampleRects.map((rect) =>
+          extractReferenceFeatures(image, rect, matchingSettings.smoothing, matchingSettings.sensitivity)))
         if (!isCurrent()) return
-        setSporeReference({ rect: referenceRect, features, matches: null })
+        if (summaryOutlineCacheRef.current?.image === image) {
+          samples.forEach((sample, index) => cacheOutline(summaryOutlineCacheRef.current!.values,
+            outlineCacheKey(sampleRects[index], matchingSettings.smoothing, matchingSettings.sensitivity), sample.outline))
+        }
+        const features = referenceSamples ? learnReferenceFeatures(samples) : samples[0]
+        if (measurementOutlineKey(measurementsRef.current) === '[]') {
+          const template = buildShapeTemplate(features.sampleOutlines ?? [features.outline])
+          if (template) setSummaryOutline({ imageUrl, imageId, measurementKey: '[]', points: template.points })
+        }
+        const confidenceShapeProfiles = await setConfidenceShapeProfiles(setSnapshots, imageId, matchingSettings, isCurrent)
+        if (!isCurrent()) return
+        setSporeReference((current) => current ? { ...current, features, matches: null } : null)
         setStatus('Searching the image for matching spores…')
-        const matches = await findMatchingSpores(image, features, referenceRect, matchingSettings)
+        const bitmap = await createImageBitmap(image)
+        if (!isCurrent()) {
+          bitmap.close()
+          return
+        }
+        const matches = await new Promise<SporeMatchResult>((resolve, reject) => {
+          let worker: Worker
+          try {
+            worker = new Worker(`${import.meta.env.BASE_URL}opencv-worker.js`)
+          } catch (error) {
+            bitmap.close()
+            reject(error)
+            return
+          }
+          matchingWorkerRef.current = worker
+          matchingWorkerRejectRef.current = reject
+          const finish = () => {
+            if (matchingWorkerRef.current === worker) {
+              matchingWorkerRef.current = null
+              matchingWorkerRejectRef.current = null
+            }
+            worker.terminate()
+          }
+          worker.onmessage = (event: MessageEvent<{ result?: SporeMatchResult; error?: string }>) => {
+            finish()
+            if (event.data.error) reject(new Error(event.data.error))
+            else if (event.data.result) resolve(event.data.result)
+            else reject(new Error('Detection failed'))
+          }
+          worker.onerror = (event) => {
+            finish()
+            reject(new Error(event.message || 'Detection worker failed'))
+          }
+          worker.onmessageerror = () => {
+            finish()
+            reject(new Error('Detection worker returned unreadable data'))
+          }
+          try {
+            worker.postMessage({
+              openCvUrl: new URL(openCvUrl, window.location.href).href,
+              entryUrl: new URL(matchingWorkerUrl, window.location.href).href,
+              request: {
+                image: bitmap,
+                reference: features,
+                referenceBox: referenceRect,
+                referenceBoxes: knownReferenceRects,
+                tuning: mobileMode ? { ...matchingSettings, multiPipeline: mobileMode === 'multi' } : matchingSettings,
+                rejections: reviewRejectionsRef.current,
+                confidenceShapeProfiles,
+              },
+            }, [bitmap])
+          } catch (error) {
+            finish()
+            bitmap.close()
+            reject(error)
+          }
+        })
         if (!isCurrent()) return
-        setSporeReference({ rect: referenceRect, features, matches })
+        const cv = await loadOpenCv()
+        if (!isCurrent()) return
+        matches.matches = matches.matches.filter((match) => !overlapsReviewedRejection(cv, match, reviewRejectionsRef.current))
+        setSporeReference((current) => current ? { ...current, features, matches } : null)
         const tentative = matches.matches.filter((match) => match.recovery).length
-        setStatus(tentative ? `Found ${matches.matches.length - tentative} matches · ${tentative} tentative recoveries` : `Found ${matches.matches.length} matching spores`)
-      })().catch(() => {
-        if (isCurrent()) setStatus('Reference analysis failed · select the reference again')
+        const knownBoxes = mobileMode ? detectionInputs.measurements.flatMap((measurement) => measurement.kind === 'box' ? [measurement.rect] : []) : []
+        const hasNewCandidates = !mobileMode || matches.matches.some((match) => !knownBoxes.some((box) => boxIntersectionOverUnion(cv, match, box) >= 0.5))
+        if (mobileMode) {
+          setMobileDetectionProgress({ ...detectionInputs, stage: nextMobileDetectionStage(mobileMode, hasNewCandidates) })
+          setMobileDetectionResultsOpen(true)
+        }
+        setStatus(mobileMode && !hasNewCandidates
+          ? mobileMode === 'default' ? 'No new spores found · the next search uses slower multi-pipeline matching' : 'No new spores found with either detector · change measurements or rejections to search again'
+          : tentative ? `Found ${matches.matches.length - tentative} matches · ${tentative} tentative recoveries` : `Found ${matches.matches.length} matching spores`)
+      })().catch((error: unknown) => {
+        if (isCurrent()) {
+          console.error('Reference analysis failed', error)
+          setStatus('Reference analysis failed · select the reference again')
+        }
       }).finally(() => {
         if (isCurrent()) setMatchingBusy(false)
       })
@@ -372,8 +599,12 @@ function App() {
     return () => {
       window.clearTimeout(timer)
       if (referenceTokenRef.current === token) referenceTokenRef.current += 1
+      matchingWorkerRef.current?.terminate()
+      matchingWorkerRef.current = null
+      matchingWorkerRejectRef.current?.(new Error('Detection cancelled'))
+      matchingWorkerRejectRef.current = null
     }
-  }, [referenceRect, matchingSettings, imageUrl])
+  }, [referenceRect, referenceSamples, knownReferenceRects, matchingSettings, imageUrl, imageId, setSnapshots, rejectionReset])
   const interactionRef = useRef({ tool, calibration })
   interactionRef.current = { tool, calibration }
   const detectionPixelsPerUnit = calibration
@@ -434,13 +665,13 @@ function App() {
 
   useEffect(() => {
     if (!storageReady || !imageBlob || !imageSize || !imageId || !calibration) return
-    const record = createImageRecord(imageId, imageBlob, { imageName, imageWidth: imageSize.x, imageHeight: imageSize.y, calibration, measurements })
+    const record = createImageRecord(imageId, imageBlob, { imageName, imageWidth: imageSize.x, imageHeight: imageSize.y, calibration, measurements, ...(currentSummaryOutline && { summaryOutline: currentSummaryOutline }) })
     setStorageStatus('Saving locally')
     void saveImageRecord(record).then(() => {
       setSavedImageRecords((current) => [record, ...current.filter((entry) => entry.id !== record.id)])
       setStorageStatus('Saved locally')
     }).catch(() => setStorageStatus('Local save failed. Export a ZIP backup.'))
-  }, [storageReady, imageBlob, imageSize, imageId, imageName, calibration, measurements])
+  }, [storageReady, imageBlob, imageSize, imageId, imageName, calibration, measurements, currentSummaryOutline])
 
   useEffect(() => {
     if (!storageReady || !setSnapshots.length) return
@@ -679,15 +910,21 @@ function App() {
       }
 
       resetAutoDetect()
+      resetReviewRejections()
       measurementGestureRef.current = null
       imageRef.current = image
       autoCircularCropAppliedRef.current = false
+      const nextImageId = restoredId ?? crypto.randomUUID()
       setImageSize({ x: image.naturalWidth, y: image.naturalHeight })
       setImageUrl(url)
+      setSummaryOutline(imageRecord?.summaryOutline && imageRecord.imageWidth === image.naturalWidth && imageRecord.imageHeight === image.naturalHeight
+        ? { imageUrl: url, imageId: nextImageId, measurementKey: measurementOutlineKey(imageRecord.measurements), points: imageRecord.summaryOutline }
+        : null)
+      setSummaryOutlineStatus(null)
       lastDetectionPointRef.current = null
       setPreviewOpen(false)
       setImageName(fileName)
-      setImageId(restoredId ?? crypto.randomUUID())
+      setImageId(nextImageId)
       setImageBlob(png)
       setProcessingOpen(false)
       setMobilePanel(null)
@@ -811,6 +1048,7 @@ function App() {
   const unloadImage = () => {
     imageLoadEpochRef.current += 1
     resetAutoDetect()
+    resetReviewRejections()
     setImageBlob(null)
     setProcessingOpen(false)
     setMobilePanel(null)
@@ -818,6 +1056,8 @@ function App() {
     imageRef.current = null
     setPendingImport(null)
     setImageUrl('')
+    setSummaryOutline(null)
+    setSummaryOutlineStatus(null)
     setImageName('')
     setImageId('')
     setImageSize(null)
@@ -893,14 +1133,20 @@ function App() {
   const resetAutoDetect = () => {
     referenceTokenRef.current += 1
     detectionEpochRef.current += 1
+    matchingWorkerRef.current?.terminate()
+    matchingWorkerRef.current = null
+    matchingWorkerRejectRef.current?.(new Error('Detection cancelled'))
+    matchingWorkerRejectRef.current = null
     if (selectingReference || editingReviewId) setBoxEditor(null)
     setSelectingReference(false)
     setSporeReference(null)
+    setMobileDetectionResultsOpen(false)
     setMatchingBusy(false)
     setDetectionReview(null)
     setDetectionReviewError(null)
     setEditingReviewId(null)
     setRecordingDetections(false)
+    setRejectingDetection(false)
     setIncludeTentativeMeasurements(false)
     setShowRejectedOutlines(false)
     setManualStart(null)
@@ -909,18 +1155,31 @@ function App() {
   }
 
   const startAutoDetect = () => {
-    if (!calibration || detecting || matchingBusy) return
+    if (!calibration || detecting || matchingBusy || isMobile && mobileDetectionStage === 'exhausted') return
     resetAutoDetect()
     setMobilePanel(null)
-    setSelectingReference(true)
     setTool('measure')
     setCalibrationDraft(null)
+    const measuredBoxes = measurements.flatMap((measurement) => measurement.kind === 'box' ? [measurement.rect] : [])
+    if (measuredBoxes.length >= LEARNED_REFERENCE_MINIMUM) {
+      const learned = learnedReferenceBoxes(measuredBoxes)
+      setSporeReference({
+        ...learned,
+        source: 'learned',
+        features: null,
+        matches: null,
+      })
+      setStatus('Analysing reference spore…')
+      return
+    }
+    setSelectingReference(true)
     setStatus('Click a representative spore to use as the reference')
   }
 
   const cancelAutoDetect = () => {
+    const wasRunning = matchingBusy || detecting
     resetAutoDetect()
-    setStatus('Reference selection cancelled')
+    setStatus(wasRunning ? 'Detection cancelled' : 'Reference selection cancelled')
   }
 
   const discardAutoDetect = () => {
@@ -930,9 +1189,18 @@ function App() {
 
   const closeMobilePanel = () => {
     setMobilePanel(null)
-    document.querySelector<HTMLButtonElement>(mobilePanel === 'detection'
+    document.querySelector<HTMLButtonElement>(mobilePanel === 'detection' || mobilePanel === 'scale' && calibration
       ? '.mobile-menu-toggle'
       : `.mobile-workflow [data-panel="${mobilePanel}"]`)?.focus()
+  }
+
+  const closeMobileDetectionResults = () => {
+    setMobileDetectionResultsOpen(false)
+    requestAnimationFrame(() => {
+      const target = document.querySelector<HTMLButtonElement>('.mobile-workflow [data-action="auto-detect"]:not(:disabled)')
+        ?? document.querySelector<HTMLButtonElement>('.mobile-menu-toggle')
+      target?.focus()
+    })
   }
 
   const onPointerDown = (event: PointerEvent<HTMLCanvasElement>) => {
@@ -968,17 +1236,20 @@ function App() {
       }
       setStatus('Click inside a saved measurement box')
     } else if (tool === 'calibrate') {
-      if (calibrationDraft && calibrationLocked && viewRef.current && imageSize) {
+      if (calibrationDraft && viewRef.current && imageSize) {
         const bounds = viewRef.current.getBoundingClientRect()
         const scale = Math.max(0.01, Math.min((bounds.width - 64) / imageSize.x, (bounds.height - 64) / imageSize.y) * zoom)
         const startGap = distance(point, calibrationDraft.start) * scale
-        const endGap = distance(point, calibrationDraft.end) * scale
+        const endGap = calibrationLocked ? distance(point, calibrationDraft.end) * scale : Infinity
         const grabRadius = 32
         if (Math.min(startGap, endGap) <= grabRadius) {
-          calibrationHandleRef.current = { pointerId: event.pointerId, key: startGap <= endGap ? 'start' : 'end' }
+          const key = startGap <= endGap ? 'start' : 'end'
+          calibrationTapRef.current = { pointerId: event.pointerId, start: { x: event.clientX, y: event.clientY }, point, key }
+          if (calibrationLocked) calibrationHandleRef.current = { pointerId: event.pointerId, key }
           event.currentTarget.setPointerCapture(event.pointerId)
+          return
         }
-        return
+        if (calibrationLocked) return
       }
       if (!calibrationDraft || !calibrationLocked) {
         // Touch commits on release so a pinch started by a second finger doesn't drop a point.
@@ -994,8 +1265,10 @@ function App() {
     }
   }
 
-  const placeCalibrationPoint = (point: Point) => {
-    if (!calibrationDraft) {
+  const placeCalibrationPoint = (point: Point, key?: 'start' | 'end') => {
+    if (calibrationDraft && key) {
+      setCalibrationDraft(calibrationLocked ? { ...calibrationDraft, [key]: point } : { start: point, end: point })
+    } else if (!calibrationDraft) {
       setCalibrationDraft({ start: point, end: point })
       setCalibrationLocked(false)
     } else if (!calibrationLocked) {
@@ -1048,7 +1321,7 @@ function App() {
     if (touchPointersRef.current.size < 2) pinchRef.current = null
     const tap = calibrationTapRef.current
     calibrationTapRef.current = null
-    if (tap && tap.pointerId === event.pointerId && distance(tap.start, { x: event.clientX, y: event.clientY }) <= 8) placeCalibrationPoint(toImagePoint(event) ?? tap.point)
+    if (tap && tap.pointerId === event.pointerId && distance(tap.start, { x: event.clientX, y: event.clientY }) <= 8) placeCalibrationPoint(toImagePoint(event) ?? tap.point, tap.key)
     setDragOrigin(null)
     calibrationHandleRef.current = null
     if (!calibration || event.button !== 0) return
@@ -1164,7 +1437,7 @@ function App() {
   }
 
   const saveImageToSet = () => {
-    if (!calibration || !imageSize || !imageId || !imageBlob || !measurements.length) return
+    if (!calibration || !imageSize || !imageId || !imageBlob || !measurements.length || summaryOutlinePending) return
     const snapshot: MeasurementSetImage = {
       id: imageId,
       imageName,
@@ -1172,6 +1445,7 @@ function App() {
       imageHeight: imageSize.y,
       calibration,
       measurements,
+      ...(currentSummaryOutline && { summaryOutline: currentSummaryOutline }),
     }
     const record = createImageRecord(imageId, imageBlob, snapshot)
     const nextSnapshots = setSnapshots.some((entry) => entry.id === imageId)
@@ -1230,12 +1504,64 @@ function App() {
 
   const openDetectionReview = () => {
     if (!calibration || matchingBusy || recordingDetections || !exportableDetections.length) return
-    setDetectionReview(exportableDetections.map((detection) => ({ ...detection })))
+    const matchesById = new Map(sporeReference?.matches?.matches.map((match) => [match.id, match]))
+    setDetectionReview(exportableDetections.map((detection) => ({
+      ...detection,
+      confidenceCandidate: matchesById.get(detection.id),
+    })))
     setDetectionReviewError(null)
   }
 
+  const resetReviewRejections = () => {
+    reviewRejectionsRef.current = []
+    setReviewRejections([])
+  }
+
+  const clearReviewRejections = () => {
+    resetReviewRejections()
+    setRejectionReset((current) => current + 1)
+    setStatus('Rejections cleared · these objects can be detected again')
+  }
+
+  const rejectReviewedDetection = async (id: string) => {
+    if (recordingDetections || rejectingDetection) return false
+    const detection = detectionReview?.find((item) => item.id === id)
+    const image = imageRef.current
+    const token = referenceTokenRef.current
+    if (!detection || !image) return false
+    setDetectionReviewError(null)
+    if (id === 'reference-spore') {
+      setDetectionReview((current) => current?.filter((item) => item.id !== id) ?? null)
+      return true
+    }
+    setRejectingDetection(true)
+    try {
+      const features = await extractReferenceFeatures(image, detection, matchingSettings.smoothing, matchingSettings.sensitivity)
+      const cv = await loadOpenCv()
+      if (imageRef.current !== image || referenceTokenRef.current !== token) return false
+      const updated = [...reviewRejectionsRef.current, { box: { ...detection }, features }]
+      reviewRejectionsRef.current = updated
+      setReviewRejections(updated)
+      setDetectionReview((current) => current?.filter((item) => !overlapsReviewedRejection(cv, item, updated)) ?? null)
+      setSporeReference((current) => current?.matches ? {
+        ...current,
+        matches: { ...current.matches, matches: current.matches.matches.filter((match) => !overlapsReviewedRejection(cv, match, updated)) },
+      } : current)
+      setStatus('Detection rejected · it will stay excluded for this image')
+      return true
+    } catch (error) {
+      if (imageRef.current === image && referenceTokenRef.current === token) {
+        console.error('Could not learn rejected detection', error)
+        setDetectionReviewError('Could not remember rejected detection · try again')
+      }
+      return false
+    } finally {
+      if (imageRef.current === image && referenceTokenRef.current === token) setRejectingDetection(false)
+    }
+  }
+
   const acceptReviewedDetections = async () => {
-    if (!calibration || matchingBusy || recordingDetections || !detectionReview?.length) return
+    if (!calibration || matchingBusy || recordingDetections || rejectingDetection || !detectionReview?.length) return
     const image = imageRef.current
     const token = referenceTokenRef.current
     if (!image) return
@@ -1263,6 +1589,7 @@ function App() {
         setStatus('No new measurements added · all detections overlap existing boxes')
       }
       resetAutoDetect()
+      if (isMobile) requestAnimationFrame(() => document.querySelector<HTMLButtonElement>('.mobile-workflow [data-panel="measurements"]')?.focus())
     } catch {
       if (referenceTokenRef.current === token) {
         setStatus('Could not record detected spores')
@@ -1290,8 +1617,8 @@ function App() {
   }
 
   const exportActiveImageRecord = () => {
-    if (!imageSize || !imageBlob) return
-    void exportProject([createImageRecord(imageId, imageBlob, { imageName, imageWidth: imageSize.x, imageHeight: imageSize.y, calibration, measurements })])
+    if (!imageSize || !imageBlob || summaryOutlinePending) return
+    void exportProject([createImageRecord(imageId, imageBlob, { imageName, imageWidth: imageSize.x, imageHeight: imageSize.y, calibration, measurements, ...(currentSummaryOutline && { summaryOutline: currentSummaryOutline }) })])
   }
 
   const activeSet = (): StoredMeasurementSet => ({ id: setId, name: setName.trim() || 'Measurement set', unit: setUnit, updatedAt: Date.now(), imageRecordIdsList: setSnapshots.map((entry) => entry.id), images: setSnapshots, attachments: setAttachments })
@@ -1443,7 +1770,7 @@ function App() {
     }
     if (selectingReference) {
       referenceTokenRef.current += 1
-      setSporeReference({ rect, features: null, matches: null })
+      setSporeReference({ rect, source: 'manual', features: null, matches: null })
       setSelectingReference(false)
       setBoxEditor(null)
       setMobilePanel(null)
@@ -1560,12 +1887,34 @@ function App() {
 
   const translatedStatus = translateStatus(status, locale)
   const compactStatus = translatedStatus.split(/\s+·\s+|:\s+(?![^()]*\))/, 1)[0]
-  const detectionMatchSummary = sporeReference?.matches && <p className="detection-match-count" role="status">{t('{count} direct + split matches (+ reference)', { count: directSplitMatchCount })}</p>
+  const detectionMatchSummary = sporeReference?.matches && <p className="detection-match-count" role="status">{t(
+    sporeReference.source === 'manual' ? '{count} direct + split matches (+ reference)' : '{count} direct + split matches',
+    { count: directSplitMatchCount },
+  )}</p>
+  const profileOutlines = sporeReference?.source === 'learned' ? sporeReference.features?.sampleOutlines : undefined
+  const summaryOutlinePoints = useMemo(() => {
+    return currentSummaryOutline ? outlineThumbnailPoints(currentSummaryOutline) : undefined
+  }, [currentSummaryOutline])
+  const profileOverlay = useMemo(() => {
+    if (!profileOutlines || !referenceRect) return undefined
+    const template = buildShapeTemplate(profileOutlines)
+    if (!template) return undefined
+    const maxX = Math.max(...template.points.map((point) => Math.abs(point.x)))
+    const maxY = Math.max(...template.points.map((point) => Math.abs(point.y)))
+    const scale = Math.min(84 / Math.max(referenceRect.width, 2 * maxX), 44 / Math.max(referenceRect.height, 2 * maxY))
+    const points = template.points.map((point) => `${50 + point.x * scale},${30 + point.y * scale}`)
+    return { points: [...points, points[0]].join(' '), width: referenceRect.width * scale, height: referenceRect.height * scale }
+  }, [profileOutlines, referenceRect])
   const tentativeRecoveryControl = <label><input type="checkbox" checked={includeTentativeMeasurements} onChange={(event) => setIncludeTentativeMeasurements(event.target.checked)} />{sporeReference?.matches ? t('Include tentative recoveries ({count})', { count: tentativeMatchCount }) : t('Include tentative recoveries')}</label>
-  const reviewDetectionsButton = <button className="button" type="button" disabled={matchingBusy || recordingDetections || !exportableDetections.length || measurements.length >= MAX_IMAGE_RECORD_MEASUREMENTS} onClick={openDetectionReview}><Plus size={16} aria-hidden="true" />{sporeReference?.matches ? t('Review detections ({count})', { count: exportableDetections.length }) : t('Review detections')}</button>
+  const reviewDetectionsButton = (className = 'button') => <button className={className} type="button" disabled={matchingBusy || recordingDetections || !exportableDetections.length || measurements.length >= MAX_IMAGE_RECORD_MEASUREMENTS} onClick={openDetectionReview}><Plus size={16} aria-hidden="true" />{sporeReference?.matches ? t('Review detections ({count})', { count: exportableDetections.length }) : t('Review detections')}</button>
+  const rejectionControls = reviewRejections.length > 0 && <div className="review-rejection-controls">
+    <button className="button button-small" type="button" disabled={rejectingDetection || recordingDetections || detectionReview !== null} onClick={clearReviewRejections}>{t('Clear rejections ({count})', { count: reviewRejections.length })}</button>
+    <small>{t('Kept only for this image. Similar candidates are flagged, not excluded.')}</small>
+  </div>
+  const showMobileDetectionResults = isMobile && mobileDetectionResultsOpen && !!sporeReference?.matches && !matchingBusy && !selectingReference && !processingOpen && !mobilePanel
 
   return (
-    <main className="app-shell" lang={language}>
+    <main className="app-shell" lang={language} data-mobile-detection-results={showMobileDetectionResults}>
       <header className="topbar" onKeyDown={(event) => {
         if (event.key === 'Escape' && mobileMenuOpen) {
           setMobileMenuOpen(false)
@@ -1583,6 +1932,11 @@ function App() {
         <div id="topbar-actions" className="topbar-actions" data-mobile-open={mobileMenuOpen}>
           <span className="offline-indicator"><i />{t('Local workspace')}</span>
             <label className="language-picker"><span>{t('Language')}</span><select aria-label={t('Language')} value={language} onChange={(event) => { setLanguage(event.target.value); setMobileMenuOpen(false) }}>{Object.entries(locales).map(([code, languageLocale]) => <option key={code} value={code}>{languageLocale.languageName}</option>)}</select></label>
+          {imageSize && calibration && <button className="button button-quiet mobile-scale-settings" type="button" disabled={processingOpen} aria-controls="measure-panel" onClick={() => {
+            setMobileMenuOpen(false)
+            setMobilePanel('scale')
+            requestAnimationFrame(() => document.querySelector<HTMLButtonElement>('.mobile-panel-close')?.focus())
+          }}>{t('Image scale')}</button>}
           {calibration && <button className="button button-quiet mobile-detection-settings" type="button" disabled={processingOpen} aria-controls="measure-panel" onClick={() => {
             setMobileMenuOpen(false)
             setMobilePanel('detection')
@@ -1601,7 +1955,7 @@ function App() {
         <aside className="tool-rail" aria-label={t('Tools')}>
           {imageSize && <div className="rail-group">
             {calibration && <button className={`tool-button ${tool === 'measure' ? 'is-active' : ''}`} type="button" title={t('Measure object')} aria-label={t('Measure object')} disabled={!calibration} onClick={() => { setMobilePanel(null); setTool('measure'); setCalibrationDraft(null); setManualStart(null); setManualDraft(null) }}><span className="tool-glyph box-glyph" /></button>}
-            <button className={`tool-button ${tool === 'calibrate' ? 'is-active' : ''}`} type="button" title={t('Calibrate scale')} aria-label={t('Calibrate scale')} onClick={() => { setMobilePanel(null); setTool('calibrate'); setManualStart(null); setManualDraft(null); setStatus(calibrationLocked ? 'Drag either end to adjust, then enter the distance' : 'Click two points on a known scale bar') }}><span className="tool-glyph calibrate-glyph" /></button>
+            <button className={`tool-button ${tool === 'calibrate' ? 'is-active' : ''}`} type="button" title={t('Calibrate scale')} aria-label={t('Calibrate scale')} onClick={() => { setMobilePanel(null); setTool('calibrate'); setManualStart(null); setManualDraft(null); setStatus(calibrationLocked ? 'Tap near either end or drag it to adjust, then enter the distance' : 'Click two points on a known scale bar') }}><span className="tool-glyph calibrate-glyph" /></button>
             {calibration && measurements.length > 0 && <button className={`tool-button ${tool === 'select' ? 'is-active' : ''}`} type="button" title={t('Select or edit a box')} aria-label={t('Select or edit a box')} disabled={!calibration || !measurements.length} onClick={() => { setMobilePanel(null); setTool('select') }}><span className="tool-glyph select-glyph"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 1.5v12l3.2-3.1 2.1 4.6 2-.9-2.1-4.5H12z" /></svg></span></button>}
             <button className={`tool-button ${tool === 'pan' ? 'is-active' : ''}`} type="button" title={t('Pan image')} aria-label={t('Pan image')} onClick={() => { setMobilePanel(null); setTool('pan') }}><span className="tool-glyph pan-glyph" /></button>
             <button className="tool-button" type="button" title={t('New image')} aria-label={t('New image')} onClick={() => fileInputRef.current?.click()}><ImageIcon size={16} aria-hidden="true" /></button>
@@ -1636,14 +1990,27 @@ function App() {
             {imageSize && <button className="button button-small" type="button" onClick={setFit} disabled={!imageSize}>{t('Fit view')}</button>}
             {imageSize && <button className={`tool-button ${processingOpen ? 'is-active' : ''}`} type="button" title={t(calibration || measurements.length ? 'Crop image' : 'Crop and resample before calibration')} aria-label={t(calibration || measurements.length ? 'Crop image' : 'Crop and resample')} aria-pressed={processingOpen} disabled={cropBusy || detecting || matchingBusy || selectingReference} onClick={() => { if (processingOpen) { setProcessingOpen(false); setMobilePanel(null) } else openCrop() }}><Crop size={17} /></button>}
           </div>
-          {selectingReference && <div className="mobile-reference-prompt" role="status"><span>{t('Click a representative spore on the image. You can refine the box before accepting it.')}</span><button className="close-detection-flow" type="button" title={t('Cancel')} aria-label={t('Cancel')} onClick={cancelAutoDetect}><span aria-hidden="true">×</span></button></div>}
-          {(detecting || matchingBusy) && <div className="detection-progress" role="status">
+          {selectingReference && <div className="mobile-reference-prompt" role="status"><span>{t('Click a representative spore on the image. You can refine the box before accepting it.')}</span></div>}
+          {(detecting || matchingBusy) && <div className="detection-progress" role="group" aria-label={t('Detection progress')}>
             <span className="activity-spinner" aria-hidden="true" />
-            <span>{t(matchingBusy ? sporeReference?.features ? 'Searching the image for matching spores…' : 'Analysing reference spore…' : 'Detecting…')}</span>
+            <span role="status">{t(matchingBusy ? sporeReference?.features ? 'Searching the image for matching spores…' : 'Analysing reference spore…' : 'Detecting…')}</span>
+            {(selectingReference || matchingBusy) && <button className="button button-small detection-cancel" type="button" onClick={cancelAutoDetect}>{t('Cancel')}</button>}
           </div>}
           {calibration && boxMeasurements.length > 0 && <section className="spore-title-bar" aria-label={t('Mycological spore summary')}>
             <div className="summary-heading"><span className="eyebrow">{t(summaryMethodLabels[summarySettings.method])}</span><button className="tool-button" type="button" title={t('Configure mycological summary')} aria-label={t('Configure mycological summary')} onClick={() => setSummarySettingsOpen(true)}><Settings2 size={16} /></button></div>
-            <strong><SummaryText text={mycologicalTitle} /></strong>
+            <div className="spore-summary-body">
+              <strong><SummaryText text={mycologicalTitle} /></strong>
+              {summaryOutlinePoints && <div className="summary-outline" title={t('Spore shape based on accepted measurements')}>
+                <svg viewBox="0 0 100 60" role="img" aria-label={t('Spore shape based on accepted measurements')}>
+                  <polyline points={summaryOutlinePoints} />
+                </svg>
+                <span>{t('Last outline')}</span>
+              </div>}
+              {!summaryOutlinePoints && (summaryOutlinePending || currentOutlineStatus === 'error') &&
+                <div className="summary-outline" role="status">{t(summaryOutlinePending ? 'Updating spore shape…' : 'Could not update spore shape')}</div>}
+              {!summaryOutlinePoints && !summaryOutlinePending && currentOutlineStatus === 'unavailable' &&
+                <div className="summary-outline summary-outline-empty" aria-hidden="true" />}
+            </div>
           </section>}
           <div className={`canvas-wrap ${!imageSize ? 'is-empty' : ''}`} ref={viewRef}>
             {imageUrl ? (
@@ -1683,7 +2050,7 @@ function App() {
               <form className="calibration-popover" onSubmit={saveCalibration}>
                 {!calibrationEntering ? (
                   <div className="calibration-adjust">
-                    <span>{t('Zoom and drag the ends to position them')}</span>
+                    <span>{t('Tap near an end to move it, or zoom and drag')}</span>
                     <button className="button button-primary" type="button" onClick={() => setCalibrationEntering(true)}>{t('Enter distance')}</button>
                   </div>
                 ) : (<>
@@ -1699,12 +2066,6 @@ function App() {
               </form>
             )}
           </div>
-          {sporeReference?.matches && !matchingBusy && !selectingReference && !processingOpen && <div className="mobile-detection-actions" role="region" aria-label={t('Review detections')}>
-            <button className="close-detection-flow" type="button" title={t('Clear reference')} aria-label={t('Clear reference')} onClick={discardAutoDetect}><span aria-hidden="true">×</span></button>
-            {detectionMatchSummary}
-            {tentativeRecoveryControl}
-            {reviewDetectionsButton}
-          </div>}
           <footer className="image-footer">
             <span>{imageSize ? `${imageSize.x} × ${imageSize.y} px` : t('No image loaded')}</span>
             <span className="footer-separator">/</span>
@@ -1713,6 +2074,22 @@ function App() {
             <span>{t(tool === 'measure' ? 'Measure object' : tool === 'calibrate' ? 'Click two points on a known length' : tool === 'select' ? 'Click a box to edit its measurement' : 'Drag to move image')}</span>
             {storageStatus && <span className="mobile-storage-status" role="status">{t(storageStatus)}</span>}
           </footer>
+          {showMobileDetectionResults && <section className="mobile-detection-actions" aria-label={t('Detection results')}>
+            <div className="mobile-detection-heading">
+              <div>
+                <h2>{t('Detection results')}</h2>
+                <p role="status">{t('{count} matches', { count: directSplitMatchCount })} <span aria-hidden="true">·</span> {t('{count} tentative', { count: tentativeMatchCount })}{sporeReference?.source === 'manual' && <> <span aria-hidden="true">·</span> {t('Reference included')}</>}</p>
+              </div>
+              <button className="close-detection-flow" type="button" title={t('Close detection results')} aria-label={t('Close detection results')} onClick={closeMobileDetectionResults}><span aria-hidden="true">×</span></button>
+            </div>
+            {tentativeMatchCount > 0 && tentativeRecoveryControl}
+            {mobileDetectionStage !== 'default' && <p className="mobile-detection-hint">{t(mobileDetectionStage === 'multi' ? 'The next search uses slower multi-pipeline matching' : 'No new spores found with either detector · change measurements or rejections to search again')}</p>}
+            <div className="mobile-detection-buttons">
+              {reviewDetectionsButton('button button-primary')}
+              <button className="button" type="button" disabled={!imageSize || detecting || matchingBusy || mobileDetectionStage === 'exhausted'} onClick={startAutoDetect}>{t(mobileDetectionStage === 'multi' ? 'Search again (slower)' : 'Search again')}</button>
+            </div>
+            {rejectionControls}
+          </section>}
         </div>
 
         <aside id="measure-panel" className="measure-panel" data-mobile-panel={mobilePanel ?? ''} data-desktop-panel={desktopPanel ?? ''} onKeyDown={(event) => {
@@ -1789,7 +2166,7 @@ function App() {
           </section>}
 
           {calibration && <section className="detection-settings" data-mobile-group="detection" aria-labelledby="detection-settings-title">
-            <button className="button button-primary auto-detect-button" type="button" disabled={!imageSize || detecting || selectingReference || matchingBusy} onClick={startAutoDetect}>
+            <button className="button button-primary auto-detect-button" type="button" disabled={!imageSize || detecting || selectingReference || matchingBusy || isMobile && mobileDetectionStage === 'exhausted'} onClick={startAutoDetect}>
               {(detecting || matchingBusy) && <span className="activity-spinner" aria-hidden="true" />}
               {t(detecting || matchingBusy ? 'Detecting…' : 'Auto-detect')}
             </button>
@@ -1797,23 +2174,50 @@ function App() {
               <span id="detection-settings-title">{t('Detection settings')}</span>
               <button ref={previewButtonRef} className="text-button detection-preview-open" type="button" disabled={!imageSize || detecting} onClick={() => setPreviewOpen(true)}>{t('Detection preview')}</button>
             </div>
-            {selectingReference && <div className="auto-detect-step" role="status">
-              <span>{t('Click a representative spore on the image. You can refine the box before accepting it.')}</span>
+            <p className="auto-detect-profile-hint">{boxMeasurements.length >= LEARNED_REFERENCE_MINIMUM
+              ? t(boxMeasurements.length === 1 ? 'Uses a profile from one reviewed measurement.' : 'Uses a learned profile from {count} reviewed measurements.', { count: boxMeasurements.length })
+              : t('Measure a spore to create a profile, or select a reference manually.')}</p>
+            {rejectionControls}
+            {boxMeasurements.length >= LEARNED_REFERENCE_MINIMUM && !selectingReference && <label className="multi-pipeline-control learned-multi-pipeline-control">
+              <input type="checkbox" checked={!!matchingSettings.multiPipeline} onChange={(event) => setMatchingSettings((current) => ({ ...current, multiPipeline: event.target.checked }))} />
+              <span>{t('Multi-pipeline matching (slower)')}</span>
+            </label>}
+            {selectingReference && <div className="auto-detect-step" role="group" aria-label={t('Auto-detect')}>
+              <div className="auto-detect-step-content">
+                <span role="status">{t('Click a representative spore on the image. You can refine the box before accepting it.')}</span>
+                <label className="multi-pipeline-control desktop-multi-pipeline-control">
+                  <input type="checkbox" checked={!!matchingSettings.multiPipeline} onChange={(event) => setMatchingSettings((current) => ({ ...current, multiPipeline: event.target.checked }))} />
+                  <span>{t('Multi-pipeline matching (slower)')}</span>
+                </label>
+              </div>
               <button className="close-detection-flow" type="button" title={t('Cancel')} aria-label={t('Cancel')} onClick={cancelAutoDetect}><span aria-hidden="true">×</span></button>
             </div>}
             {sporeReference && !selectingReference && <div className="auto-detect-reference" aria-busy={matchingBusy}>
               <button className="close-detection-flow" type="button" title={t('Clear reference')} aria-label={t('Clear reference')} onClick={discardAutoDetect}><span aria-hidden="true">×</span></button>
               <i aria-hidden="true" />
-              <span>{t('Reference spore')}</span>
+              <span>{t(sporeReference.source === 'learned' ? 'Learned spore profile' : 'Reference spore')}</span>
               <strong>{formatLength(sporeReference.rect.width / calibration.pixelsPerUnit)} × {formatLength(sporeReference.rect.height / calibration.pixelsPerUnit)} {calibration.unit} · Q {(sporeReference.rect.width / sporeReference.rect.height).toFixed(2)}</strong>
               {sporeReference.features && <small>{t('Area {area} {unit}²', { area: formatLength(sporeReference.features.area / calibration.pixelsPerUnit ** 2), unit: calibration.unit })}</small>}
-              {matchingBusy && <div className="matching-progress" role="status">
+              {sporeReference.source === 'learned' && <small>{t(sporeReference.sampleRects?.length === 1 ? 'Profile built from one reviewed measurement' : 'Profile built from {count} reviewed measurements', { count: sporeReference.sampleRects?.length ?? 0 })}</small>}
+              {matchingBusy && <div className="matching-progress" role="group" aria-label={t('Detection progress')}>
                 <span className="activity-spinner" aria-hidden="true" />
-                <span>{t(sporeReference.features ? 'Searching the image for matching spores…' : 'Analysing…')}</span>
+                <span role="status">{t(sporeReference.features ? 'Searching the image for matching spores…' : 'Analysing…')}</span>
+                <button className="button button-small detection-cancel" type="button" onClick={cancelAutoDetect}>{t('Cancel')}</button>
               </div>}
               {sporeReference.features && <svg className="reference-histogram" viewBox="0 0 255 40" preserveAspectRatio="none" role="img" aria-label={t('Reference grayscale histogram')}>
                 <polyline points={sporeReference.features.histogram.map((value, bin, all) => `${bin},${40 - value / Math.max(...all) * 38}`).join(' ')} />
               </svg>}
+              {profileOverlay && <div className="learned-outline-overlay">
+                <svg viewBox="0 0 100 60" role="img" aria-label={t('Consensus outline and median measurement box')}>
+                  <line x1="50" y1="4" x2="50" y2="56" aria-hidden="true" />
+                  <line x1="4" y1="30" x2="96" y2="30" aria-hidden="true" />
+                  <rect x={50 - profileOverlay.width / 2} y={30 - profileOverlay.height / 2} width={profileOverlay.width} height={profileOverlay.height} />
+                  <polyline points={profileOverlay.points} />
+                </svg>
+                <span>{t('Aligned profile overlay')}</span>
+              </div>}
+              {sporeReference.features && !(sporeReference.features.sampleOutlines ?? [sporeReference.features.outline]).some((outline) => outline.length >= 3)
+                && <small>{t('No reliable outer outline found; shape matching is unavailable.')}</small>}
               {expertMode && <fieldset className="matching-controls">
                 <legend>{t('Outline matching')}</legend>
                 <label className="detection-field">
@@ -1831,7 +2235,14 @@ function App() {
                 <div className="matching-options">
                   <label><input type="checkbox" checked={!!matchingSettings.relativeContrast} onChange={(event) => setMatchingSettings((current) => ({ ...current, relativeContrast: event.target.checked }))} />{t('Contrast-relative matching')}</label>
                   <label><input type="checkbox" checked={!!matchingSettings.recoverIncompleteRims} onChange={(event) => setMatchingSettings((current) => ({ ...current, recoverIncompleteRims: event.target.checked }))} />{t('Recover incomplete rims')}</label>
+                  <label><input type="checkbox" checked={!!matchingSettings.completeFromShape} onChange={(event) => setMatchingSettings((current) => ({ ...current, completeFromShape: event.target.checked }))} />{t('Complete outlines from profile shape')}</label>
+                  {boxMeasurements.length < LEARNED_REFERENCE_MINIMUM && <label className="desktop-multi-pipeline-control"><input type="checkbox" checked={!!matchingSettings.multiPipeline} onChange={(event) => setMatchingSettings((current) => ({ ...current, multiPipeline: event.target.checked }))} />{t('Multi-pipeline matching (slower)')}</label>}
                 </div>
+                {matchingSettings.multiPipeline && <label className="detection-field">
+                  <span>{t('Minimum votes')}<output>{matchingSettings.minVotes ?? 2}/4</output></span>
+                  <input aria-label={t('Minimum votes')} type="range" min="1" max="4" step="1" value={matchingSettings.minVotes ?? 2} onChange={(event) => setMatchingSettings((current) => ({ ...current, minVotes: Number(event.target.value) }))} />
+                  <small>{t('Tentative recoveries may use fewer votes')}</small>
+                </label>}
                 <div className="matching-actions">
                   <label><input type="checkbox" checked={showRejectedOutlines} onChange={(event) => setShowRejectedOutlines(event.target.checked)} />{t('Show rejected outlines')}</label>
                   <button className="icon-button" type="button" title={t('Reset matching settings')} aria-label={t('Reset matching settings')} onClick={() => { setMatchingSettings({ ...DEFAULT_MATCHING_SETTINGS }); setShowRejectedOutlines(false) }}><RotateCcw size={16} aria-hidden="true" /></button>
@@ -1840,13 +2251,39 @@ function App() {
               {sporeReference.matches && <ul className="spore-match-summary">
                 <li><i className="is-direct" aria-hidden="true" />{t('Direct matches')}<strong>{sporeReference.matches.matches.filter((match) => match.source === 'direct' && !match.recovery).length} / {sporeReference.matches.directCandidates}</strong></li>
                 <li><i className="is-watershed" aria-hidden="true" />{t('Split from clusters')}<strong>{sporeReference.matches.matches.filter((match) => match.source === 'watershed' && !match.recovery).length} · {t('{count} clusters', { count: sporeReference.matches.clusterCandidates })}</strong></li>
-                {(matchingSettings.relativeContrast || matchingSettings.recoverIncompleteRims) && <li><i className="is-tentative" aria-hidden="true" />{t('Tentative recoveries')}<strong>{sporeReference.matches.matches.filter((match) => match.recovery).length}</strong></li>}
+                {(matchingSettings.relativeContrast || matchingSettings.recoverIncompleteRims || matchingSettings.completeFromShape) && <li><i className="is-tentative" aria-hidden="true" />{t('Tentative recoveries')}<strong>{sporeReference.matches.matches.filter((match) => match.recovery).length}</strong></li>}
               </ul>}
+              {expertMode && matchingDiagnostics && <details className="matching-diagnostics">
+                <summary>{t('Pipeline diagnostics')}</summary>
+                <p>{t('Votes count pipelines passing all checks, not confidence. Rejections count attempts, including split segments. Rim recoveries are separate.')}</p>
+                <p>{t('Minimum votes')}: {matchingDiagnostics.minVotes}</p>
+                <dl>
+                  {[1, 2, 3, 4].map((votes) => <div key={votes}>
+                    <dt>{t('Votes: {count}', { count: votes })}</dt>
+                    <dd>{matchingDiagnostics.groups.filter((group) => group.pipelines.length === votes).length}</dd>
+                  </div>)}
+                  <div><dt>{t('Rejected by voting')}</dt><dd>{matchingDiagnostics.groups.filter((group) => group.outcome === 'rejected').length}</dd></div>
+                  <div><dt>{t('Tentative despite low votes')}</dt><dd>{matchingDiagnostics.groups.filter((group) => group.outcome === 'tentative').length}</dd></div>
+                </dl>
+                {matchingDiagnostics.pipelines.map((pipeline) => <section key={pipeline.name}>
+                  <strong>{t(pipeline.name)}</strong>
+                  <dl>
+                    <div><dt>{t('Generated outlines')}</dt><dd>{pipeline.generated}</dd></div>
+                    <div><dt>{t('Voting groups')}</dt><dd>{pipeline.votingGroups}</dd></div>
+                    <div><dt>{t('Rejected: image boundary')}</dt><dd>{pipeline.frameRejected}</dd></div>
+                    <div><dt>{t('Rejected: area')}</dt><dd>{pipeline.areaRejected}</dd></div>
+                    <div><dt>{t('Rejected: geometry or reference overlap')}</dt><dd>{pipeline.geometryRejected}</dd></div>
+                    <div><dt>{t('Rejected: appearance')}</dt><dd>{pipeline.appearanceRejected}</dd></div>
+                    <div><dt>{t('Rejected: aspect ratio')}</dt><dd>{pipeline.shapeRejected}</dd></div>
+                    <div><dt>{t('Rejected: splitting')}</dt><dd>{pipeline.splitRejected}</dd></div>
+                  </dl>
+                </section>)}
+              </details>}
               <div className="detection-export-controls">
                 {detectionMatchSummary}
                 {tentativeRecoveryControl}
                 <div className="detection-export-actions">
-                  {reviewDetectionsButton}
+                  {reviewDetectionsButton()}
                   <button className="button" type="button" disabled={matchingBusy || recordingDetections || !exportableDetections.length} onClick={exportDetectedSpores}><Download size={16} aria-hidden="true" />{t('Export detections CSV')}</button>
                 </div>
               </div>
@@ -1937,7 +2374,7 @@ function App() {
           {(setSnapshots.length > 0 || (calibration && measurements.length > 0)) && <section className="overview-section measurement-set-section" data-mobile-group="results" aria-labelledby="measurement-set-title">
             <div className="section-title"><span id="measurement-set-title">{t('Measurement set')}</span><div className="set-header-actions"><span className="overview-n">{t('{count} images · N = {total}', { count: measurementSet.length, total: setBoxes.length })}</span><button className="tool-button" type="button" title={t('Close image and set')} aria-label={t('Close image and set')} onClick={closeCurrentWork}><X size={16} /></button></div></div>
             <div className="set-name-field"><input aria-label={t('Set name')} placeholder={t('Set name')} value={setName} onChange={(event) => setSetName(event.target.value)} /><button className="tool-button" type="button" title={t('New set')} aria-label={t('New set')} onClick={newSet}><Plus size={17} /></button></div>
-            {calibration && measurements.length > 0 && <button className="button set-save-button" type="button" onClick={saveImageToSet}>
+            {calibration && measurements.length > 0 && <button className="button set-save-button" type="button" onClick={saveImageToSet} disabled={summaryOutlinePending}>
               <span aria-hidden="true">{currentImageInSet ? '↻' : '+'}</span> {t(currentImageInSet ? 'Update image in set' : 'Add image to set')}
             </button>}
             {!setSnapshots.length && attachmentError && <p className="attachment-error" role="alert">{t(attachmentError)}</p>}
@@ -1972,8 +2409,8 @@ function App() {
           {(imageBlob || setSnapshots.length > 0) && <div className="panel-bottom" data-mobile-group="results">
             {(calibration || setSnapshots.length > 0) && <div className="summary-line"><span>{t(setSnapshots.length ? 'Set measurements' : 'Total measurements')}</span><strong>{setSnapshots.length ? setMeasurementCount : measurements.length}</strong></div>}
             {((calibration && imageBlob) || setSnapshots.length > 0) && <div className="project-export-actions">
-              <button className="button button-export" type="button" onClick={exportActiveProject} disabled={!setSnapshots.length && !imageBlob} title={t(setSnapshots.length ? 'ZIP with all set images, calibrations, geometry and CSV' : 'ZIP with PNG image, calibration, geometry and CSV')}><Download size={16} /> {t(setSnapshots.length ? 'Export set' : 'Export image record')}</button>
-              {setSnapshots.length > 0 && calibration && imageBlob && <button className="text-button" type="button" onClick={exportActiveImageRecord} title={t('ZIP with PNG image, calibration, geometry and CSV')}><Download size={14} />{t('Export current image record')}</button>}
+              <button className="button button-export" type="button" onClick={exportActiveProject} disabled={!setSnapshots.length && (!imageBlob || summaryOutlinePending)} title={t(setSnapshots.length ? 'ZIP with all set images, calibrations, geometry and CSV' : 'ZIP with PNG image, calibration, geometry and CSV')}><Download size={16} /> {t(setSnapshots.length ? 'Export set' : 'Export image record')}</button>
+              {setSnapshots.length > 0 && calibration && imageBlob && <button className="text-button" type="button" onClick={exportActiveImageRecord} disabled={summaryOutlinePending} title={t('ZIP with PNG image, calibration, geometry and CSV')}><Download size={14} />{t('Export current image record')}</button>}
             </div>}
             <div className="storage-status" role="status"><Save size={13} />{t(imageBlob && !calibration ? 'Not saved - calibration required' : storageStatus)}</div>
             {(calibration || setSnapshots.length > 0) && <p className="storage-warning">{t('Browser storage can be cleared. Export a ZIP backup to keep a separate copy.')}</p>}
@@ -1983,12 +2420,15 @@ function App() {
           </>}
         </aside>
       </section>
-      <nav className="mobile-workflow" aria-label={t('Workflow')}>
-        {processingOpen ? (
+      <nav className="mobile-workflow" aria-label={t(selectingReference || matchingBusy ? 'Auto-detect' : 'Workflow')}>
+        {(selectingReference || matchingBusy) ? <>
+          <span className="mobile-detection-running" role="status">{t(selectingReference ? 'Auto-detect' : 'Detecting…')}</span>
+          <button type="button" onClick={cancelAutoDetect}>{t('Cancel')}</button>
+        </> : processingOpen ? (
           <button type="button" data-panel="crop" aria-controls="measure-panel" aria-expanded={mobilePanel === 'crop'} onClick={() => setMobilePanel((panel) => panel === 'crop' ? null : 'crop')}>{t(calibration || measurements.length ? 'Crop image' : 'Crop and resample')}</button>
         ) : <>
-          {imageSize && <button type="button" data-panel="scale" aria-controls="measure-panel" aria-expanded={mobilePanel === 'scale'} onClick={() => setMobilePanel((panel) => panel === 'scale' ? null : 'scale')}>{t('Image scale')}</button>}
-          {calibration && <button type="button" disabled={!imageSize || detecting || selectingReference || matchingBusy} onClick={startAutoDetect}>{t(detecting || matchingBusy ? 'Detecting…' : 'Auto-detect')}</button>}
+          {imageSize && !calibration && <button type="button" data-panel="scale" aria-controls="measure-panel" aria-expanded={mobilePanel === 'scale'} onClick={() => setMobilePanel((panel) => panel === 'scale' ? null : 'scale')}>{t('Image scale')}</button>}
+          {calibration && <button type="button" data-action="auto-detect" disabled={!imageSize || detecting || selectingReference || matchingBusy || mobileDetectionStage === 'exhausted'} title={t(mobileDetectionStage === 'exhausted' ? 'No new spores found with either detector · change measurements or rejections to search again' : mobileDetectionStage === 'multi' ? 'The next search uses slower multi-pipeline matching' : 'Auto-detect')} onClick={startAutoDetect}>{t(mobileDetectionStage === 'multi' ? 'Auto-detect (slower)' : 'Auto-detect')}</button>}
           {(calibration || measurements.length > 0) && <button type="button" data-panel="measurements" aria-controls="measure-panel" aria-expanded={mobilePanel === 'measurements'} onClick={() => setMobilePanel((panel) => panel === 'measurements' ? null : 'measurements')}>{t('Measurements')} ({measurements.length})</button>}
           {(imageBlob || setSnapshots.length > 0) && <button type="button" data-panel="results" aria-controls="measure-panel" aria-expanded={mobilePanel === 'results'} onClick={() => setMobilePanel((panel) => panel === 'results' ? null : 'results')}>{t('Results')}</button>}
         </>}
@@ -2029,8 +2469,8 @@ function App() {
         <DetectionReviewDialog
           image={imageRef.current}
           imageSize={imageSize}
-          detections={detectionReview}
-          busy={recordingDetections}
+          detections={scoredReview ?? detectionReview}
+          busy={recordingDetections || rejectingDetection}
           editing={editingReviewId !== null}
           error={detectionReviewError ? translateStatus(detectionReviewError, locale) : undefined}
           translate={t}
@@ -2038,10 +2478,7 @@ function App() {
             const pixelsPerUnit = calibration?.pixelsPerUnit ?? 1
             return `${formatLength(box.width / pixelsPerUnit)} × ${formatLength(box.height / pixelsPerUnit)} ${calibration?.unit ?? 'px'}`
           }}
-          onRemove={(id) => {
-            setDetectionReviewError(null)
-            setDetectionReview((current) => current?.filter((detection) => detection.id !== id) ?? null)
-          }}
+          onRemove={rejectReviewedDetection}
           onEdit={(detection) => {
             setEditingReviewId(detection.id)
             setSelectingReference(false)
@@ -2051,6 +2488,14 @@ function App() {
             setDetectionReview(null)
             setDetectionReviewError(null)
             setEditingReviewId(null)
+            if (showMobileDetectionResults) closeMobileDetectionResults()
+            else if (!detectionReview.length) requestAnimationFrame(() => {
+              const target = isMobile
+                ? document.querySelector<HTMLButtonElement>('.mobile-workflow [data-action="auto-detect"]:not(:disabled)')
+                  ?? document.querySelector<HTMLButtonElement>('.mobile-menu-toggle')
+                : document.querySelector<HTMLButtonElement>('.auto-detect-button:not(:disabled)')
+              target?.focus()
+            })
           }}
           onAccept={() => void acceptReviewedDetections()}
         />

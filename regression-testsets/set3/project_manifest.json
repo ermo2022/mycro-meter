@@ -1,0 +1,13 @@
+{
+  "format": "mycrometer",
+  "version": 1,
+  "kind": "set",
+  "name": "set3",
+  "unit": "µm",
+  "items": [
+    {
+      "path": "items/item_001",
+      "id": "966a6361-c4b1-453d-98ac-94ab3e7dc95f"
+    }
+  ]
+}

@@ -1,6 +1,7 @@
 import localforage from 'localforage'
 import { imageRecordCsv, measurementSetCsv, units, validateImageMeasurementData, type ImageMeasurementData, type MeasurementSetImage, type Unit } from './measurementCsv'
 import { measurementSetOverview } from './measurementSetOverview'
+import { outlineThumbnailPoints } from './outlineShape'
 
 export type StoredImageRecord = {
   id: string
@@ -250,6 +251,10 @@ export async function exportProjectBundle(records: StoredImageRecord[], set?: St
     zip.file(`${path}/metadata.json`, JSON.stringify(record.metadata, null, 2))
     zip.file(`${path}/measurements.csv`, record.csv)
     zip.file(`${path}/image.png`, await record.imageBlob.arrayBuffer())
+    if (record.metadata.summaryOutline) {
+      const points = outlineThumbnailPoints(record.metadata.summaryOutline)
+      zip.file(`${path}/spore-outline.svg`, `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 60"><title>Spore shape</title><rect width="100" height="60" fill="#f3f5ed"/><polyline points="${points}" fill="none" stroke="#22826c" stroke-width="1.4"/></svg>`)
+    }
   }
   if (set) {
     const images: MeasurementSetImage[] = records.map((record) => {

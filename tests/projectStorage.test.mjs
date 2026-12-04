@@ -258,6 +258,61 @@ test('image record and set ZIP round-trips retain geometry, calibration, PNG and
   }
 })
 
+test('outline profiles survive local snapshots and image and set ZIPs independently', async () => {
+  const outline = [{ x: -10, y: -4 }, { x: 10, y: -4 }, { x: 10, y: 4 }, { x: -10, y: 4 }]
+  const replacement = outline.map(({ x, y }) => ({ x: x / 2, y }))
+  const record = storage.createImageRecord('outline-image', image, { ...metadata, summaryOutline: outline })
+  const legacy = storage.createImageRecord('outline-legacy', image, metadata)
+  const set = { id: 'outline-set', name: 'Slides', unit: 'mm', updatedAt: Date.now(), imageRecordIdsList: [record.id, legacy.id], images: [record, legacy], attachments: [] }
+  try {
+    await storage.saveImageRecord(record)
+    await storage.saveSet(set)
+    await storage.saveImageRecord(storage.createImageRecord(record.id, image, { ...metadata, summaryOutline: replacement }))
+    const saved = await storage.listProjects()
+    assert.deepEqual(saved.imageRecords.find(entry => entry.id === record.id).metadata.summaryOutline, replacement)
+    const savedSet = saved.sets.find(entry => entry.id === set.id)
+    assert.deepEqual(savedSet.images[0].metadata.summaryOutline, outline)
+    assert.equal(savedSet.images[1].metadata.summaryOutline, undefined)
+    assert.ok(storage.projectStorageBytes(record) > storage.projectStorageBytes(legacy))
+
+    for (const isSet of [false, true]) {
+      const records = isSet ? savedSet.images : [record]
+      const blob = await storage.exportProjectBundle(records, isSet ? savedSet : undefined)
+      const zip = await JSZip.loadAsync(await blob.arrayBuffer())
+      const svg = await zip.file('items/item_001/spore-outline.svg').async('string')
+      assert.match(svg, /<polyline points="8,13\.2 92,13\.2 92,46\.8 8,46\.8 8,13\.2"/)
+      if (isSet) assert.equal(zip.file('items/item_002/spore-outline.svg'), null)
+      const restored = await storage.importProjectBundle(blob)
+      assert.deepEqual(restored.imageRecords[0].metadata.summaryOutline, outline)
+      if (isSet) {
+        assert.deepEqual(restored.set.images[0].metadata.summaryOutline, outline)
+        assert.equal(restored.set.images[1].metadata.summaryOutline, undefined)
+      }
+    }
+  } finally {
+    await storage.deleteProject(record.id, 'image-record')
+    await storage.deleteProject(set.id, 'set')
+  }
+})
+
+test('malformed or oversized outline metadata is rejected on save and import', async () => {
+  const outline = [{ x: -10, y: -4 }, { x: 10, y: -4 }, { x: 10, y: 4 }]
+  const invalidOutlines = [
+    null, [], outline.slice(0, 2), Array(513).fill(outline[0]),
+    [{ x: NaN, y: 0 }, ...outline], [{ x: Infinity, y: 0 }, ...outline],
+    [{ x: '1" onload="bad', y: 0 }, ...outline], [{ x: 1000, y: 0 }, ...outline],
+    [{ x: 1, y: 1 }, { x: 1, y: 1 }, { x: 1, y: 1 }],
+  ]
+  const archive = await storage.exportProjectBundle([storage.createImageRecord('valid-outline', image, { ...metadata, summaryOutline: outline })])
+  for (const summaryOutline of invalidOutlines) {
+    const invalid = { ...metadata, summaryOutline }
+    await assert.rejects(storage.saveImageRecord(storage.createImageRecord('invalid-outline', image, invalid)), /Invalid summary outline/)
+    const zip = await JSZip.loadAsync(await archive.arrayBuffer())
+    zip.file('items/item_001/metadata.json', JSON.stringify(invalid))
+    await assert.rejects(storage.importProjectBundle(new Blob([await zip.generateAsync({ type: 'uint8array' })])), /Invalid summary outline/)
+  }
+})
+
 test('set ZIP overview pools boxes in the set unit and includes every format per image', async () => {
   const box = (id, width, height) => ({
     ...metadata.measurements[0], id, rect: { ...metadata.measurements[0].rect, width, height },

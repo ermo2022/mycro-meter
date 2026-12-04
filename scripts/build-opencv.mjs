@@ -29,22 +29,25 @@ if (!/\b4\.0\.17\b/.test(run('emcc', ['--version']).split('\n')[0])) {
 }
 const apis = currentApis()
 const whitelist = JSON.parse(run('python3', ['-c',
-  'import json,runpy,sys; c=runpy.run_path(sys.argv[1],init_globals={"makeWhiteList":lambda x:x}); print(json.dumps({k:c[k][""] for k in ("core","imgproc")}))',
+  'import json,runpy,sys; c=runpy.run_path(sys.argv[1],init_globals={"makeWhiteList":lambda x:x}); print(json.dumps({k:c.get(k,{}).get("",[]) for k in ("core","imgproc","photo")}))',
   join(source, 'platforms/js/opencv_js.config.py')]))
 const helpers = new Set(['Mat', 'MatVector', 'Point', 'Rect', 'Scalar', 'Size', 'boxPoints', 'imread', 'imshow', 'matFromArray', 'onRuntimeInitialized'])
-const groups = { core: [], imgproc: [] }
+const extraModuleApis = {
+  photo: ['fastNlMeansDenoising'],
+}
+const groups = { core: [], imgproc: [], photo: [] }
 for (const api of apis) {
-  const group = Object.keys(groups).find((key) => whitelist[key].includes(api))
+  const group = Object.keys(groups).find((key) => whitelist[key].includes(api) || (extraModuleApis[key] && extraModuleApis[key].includes(api)))
   if (group) groups[group].push(api)
   else if (!helpers.has(api) && !/^[A-Z][A-Z0-9_]*$/.test(api)) {
-    throw new Error(`OpenCV API ${api} is not in the pinned core/imgproc whitelist or known helpers`)
+    throw new Error(`OpenCV API ${api} is not in the pinned core/imgproc/photo whitelist or known helpers`)
   }
 }
 
 const build = resolve(buildDirectory)
 mkdirSync(build, { recursive: true })
 const config = join(build, 'mycrometer-opencv.config.py')
-writeFileSync(config, `core = {'': ${JSON.stringify(groups.core)}}\nimgproc = {'': ${JSON.stringify(groups.imgproc)}}\nwhite_list = makeWhiteList([core, imgproc])\n`)
+writeFileSync(config, `core = {'': ${JSON.stringify(groups.core)}}\nimgproc = {'': ${JSON.stringify(groups.imgproc)}}\nphoto = {'': ${JSON.stringify(groups.photo)}}\nwhite_list = makeWhiteList([core, imgproc, photo])\n`)
 run('python3', [join(source, 'platforms/js/build_js.py'), build, '--build_wasm', '--config_only',
   `--config=${config}`, '--cmake_option=-DBUILD_LIST=core,imgproc,photo,js',
   '--cmake_option=-DBUILD_TESTS=OFF', '--cmake_option=-DBUILD_PERF_TESTS=OFF',

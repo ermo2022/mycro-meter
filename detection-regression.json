@@ -1,0 +1,133 @@
+{
+  "version": 1,
+  "images": {
+    "set1/items/item_001": {
+      "trials": {
+        "1796308657241": {
+          "minimumRecovered": 9,
+          "maximumRejections": 4
+        },
+        "1796308722908": {
+          "minimumRecovered": 10,
+          "maximumRejections": 7
+        },
+        "1796308722909": {
+          "minimumRecovered": 9,
+          "maximumRejections": 4
+        },
+        "1796308722911": {
+          "minimumRecovered": 9,
+          "maximumRejections": 3
+        },
+        "1796308762939": {
+          "minimumRecovered": 1,
+          "maximumRejections": 3
+        },
+        "1796308848845": {
+          "minimumRecovered": 11,
+          "maximumRejections": 6
+        }
+      }
+    },
+    "set2/items/item_001": {
+      "trials": {
+        "1796365041553": {
+          "minimumRecovered": 8,
+          "maximumRejections": 2
+        },
+        "1796365093712": {
+          "minimumRecovered": 8,
+          "maximumRejections": 2
+        },
+        "1796365093713": {
+          "minimumRecovered": 8,
+          "maximumRejections": 2
+        },
+        "1796365093714": {
+          "minimumRecovered": 8,
+          "maximumRejections": 2
+        },
+        "1796365093715": {
+          "minimumRecovered": 8,
+          "maximumRejections": 2
+        },
+        "1796365093716": {
+          "minimumRecovered": 8,
+          "maximumRejections": 2
+        },
+        "1796365093717": {
+          "minimumRecovered": 8,
+          "maximumRejections": 2
+        },
+        "1796365106026": {
+          "minimumRecovered": 8,
+          "maximumRejections": 2
+        }
+      }
+    },
+    "set3/items/item_001": {
+      "trials": {
+        "1796365734156": {
+          "minimumRecovered": 15,
+          "maximumRejections": 9
+        },
+        "1796365847855": {
+          "minimumRecovered": 13,
+          "maximumRejections": 9
+        },
+        "1796365847856": {
+          "minimumRecovered": 18,
+          "maximumRejections": 8
+        },
+        "1796365847858": {
+          "minimumRecovered": 14,
+          "maximumRejections": 9
+        },
+        "1796365847859": {
+          "minimumRecovered": 17,
+          "maximumRejections": 9
+        },
+        "1796365847862": {
+          "minimumRecovered": 12,
+          "maximumRejections": 7
+        },
+        "1796365924518": {
+          "minimumRecovered": 1,
+          "maximumRejections": 0
+        },
+        "1796365924519": {
+          "minimumRecovered": 12,
+          "maximumRejections": 7
+        }
+      }
+    },
+    "set4/items/item_001": {
+      "trials": {
+        "1796366233741": {
+          "minimumRecovered": 6,
+          "maximumRejections": 3
+        },
+        "1796366293799": {
+          "minimumRecovered": 6,
+          "maximumRejections": 3
+        },
+        "1796366293802": {
+          "minimumRecovered": 7,
+          "maximumRejections": 7
+        },
+        "1796366293803": {
+          "minimumRecovered": 6,
+          "maximumRejections": 2
+        },
+        "1796366293804": {
+          "minimumRecovered": 6,
+          "maximumRejections": 5
+        },
+        "1796366344331": {
+          "minimumRecovered": 8,
+          "maximumRejections": 7
+        }
+      }
+    }
+  }
+}

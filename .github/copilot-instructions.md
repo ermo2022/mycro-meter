@@ -1,6 +1,7 @@
 # Mycrometer Project Notes
 
 - Stack: React, TypeScript, and Vite. Run `npm run dev` for local work and `npm run build` for verification.
+- The spore regression suite (`npm run test:spore-regression`, or `node scripts/tuneSpores.mjs --review-regression`) is a manual test. Do not run it automatically after code changes; run it only when explicitly requested.
 - Keep image decoding, calibration, measurements, and exports client-side. Do not add an image upload backend.
 - TIFF decoding uses UTIF and currently measures only the first page. Preserve pixel coordinates through any display conversion.
 - Object detection uses lazily loaded OpenCV.js adaptive threshold contours without shape assumptions; keep it responsive on large images and preserve coordinates in source-image pixels.

@@ -4,6 +4,13 @@ import test from 'node:test'
 import ts from 'typescript'
 
 const source = ts.createSourceFile('App.tsx', readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
+const referenceSource = readFileSync(new URL('../src/referenceFeatures.ts', import.meta.url), 'utf8')
+const referenceModule = { exports: {} }
+const compiledReference = ts.transpileModule(referenceSource, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+}).outputText
+new Function('require', 'module', 'exports', compiledReference)(() => ({}), referenceModule, referenceModule.exports)
+const { LEARNED_REFERENCE_MINIMUM } = referenceModule.exports
 const helper = source.statements.find(statement => ts.isFunctionDeclaration(statement) && statement.name?.text === 'formatBoxDimensionsText')
 assert.ok(helper)
 const definition = [
@@ -37,6 +44,40 @@ test('box labels automatically report the longer dimension first', () => {
   assert.equal(formatBoxDimensionsText(80, 120), '120 × 80 px')
 })
 
+test('summary outline is scaled proportionally and belongs to the current image', () => {
+  let initializer
+  let currentOutline
+  function visit(node) {
+    if (ts.isVariableDeclaration(node) && node.name.getText(source) === 'summaryOutlinePoints') initializer = node.initializer
+    if (ts.isVariableDeclaration(node) && node.name.getText(source) === 'currentSummaryOutline') currentOutline = node.initializer
+    ts.forEachChild(node, visit)
+  }
+  visit(source)
+  assert.ok(initializer && ts.isCallExpression(initializer) && currentOutline)
+  const outlineModule = { exports: {} }
+  const compiledOutline = ts.transpileModule(readFileSync(new URL('../src/outlineShape.ts', import.meta.url), 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText
+  new Function('require', 'module', 'exports', compiledOutline)(() => ({}), outlineModule, outlineModule.exports)
+  const callback = initializer.arguments[0].getText(source)
+  const { outputText } = ts.transpileModule(`const currentSummaryOutline = ${currentOutline.getText(source)}; const points = ${callback}`, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 },
+  })
+  const render = new Function('summaryOutline', 'imageUrl', 'imageId', 'outlineMeasurementKey', 'outlineThumbnailPoints', `${outputText}; return points()`)
+  const renderOutline = (outline, url, id, key = 'boxes-a') => render(outline, url, id, key, outlineModule.exports.outlineThumbnailPoints)
+  const outline = { imageUrl: 'image-a', imageId: 'a', measurementKey: 'boxes-a', points: [
+    { x: -10, y: -5 }, { x: 10, y: -5 }, { x: 10, y: 5 }, { x: -10, y: 5 },
+  ] }
+  assert.equal(renderOutline(null, 'image-a', 'a'), undefined)
+  assert.equal(renderOutline(outline, 'image-b', 'a'), undefined)
+  assert.equal(renderOutline(outline, 'image-a', 'b'), undefined)
+  assert.equal(renderOutline(outline, 'image-a', 'a', 'boxes-b'), undefined)
+  const points = renderOutline(outline, 'image-a', 'a').split(' ').map(point => point.split(',').map(Number))
+  assert.deepEqual(points[0], points.at(-1))
+  assert.equal((points[1][0] - points[0][0]) / (points[2][1] - points[1][1]), 2)
+  assert.ok(points.every(([x, y]) => x >= 0 && x <= 100 && y >= 0 && y <= 60))
+})
+
 test('exiting auto-detect discards session drafts without changing recorded measurements or tuning', () => {
   let reset
   function visit(node) {
@@ -52,20 +93,29 @@ test('exiting auto-detect discards session drafts without changing recorded meas
   for (const phase of ['selecting', 'matching', 'results', 'reviewing', 'editing']) {
     const measurements = [{ id: 1, name: 'B1' }]
     const matchingSettings = { smoothing: 3, sensitivity: 6 }
+    const reviewRejections = [{ box: { centerX: 20, centerY: 30 } }]
     const state = {
       boxEditor: phase === 'selecting' || phase === 'editing' ? {} : null,
       selectingReference: phase === 'selecting',
-      sporeReference: {}, matchingBusy: phase === 'matching',
+      sporeReference: {}, matchingBusy: phase === 'matching', mobileDetectionResultsOpen: true,
       detectionReview: [{}], detectionReviewError: 'Review error',
       editingReviewId: phase === 'editing' ? 'candidate-1' : null,
-      recordingDetections: false, includeTentativeMeasurements: true, showRejectedOutlines: true,
+      recordingDetections: false, rejectingDetection: true, includeTentativeMeasurements: true, showRejectedOutlines: true,
       manualStart: {}, manualDraft: {}, detecting: phase === 'selecting',
-      measurements, matchingSettings,
+      measurements, matchingSettings, reviewRejections,
     }
     const referenceTokenRef = { current: 4 }
     const detectionEpochRef = { current: 2 }
+    let terminated = 0
+    let cancelled = 0
+    const matchingWorkerRef = { current: { terminate() { terminated += 1 } } }
+    const matchingWorkerRejectRef = { current(error) {
+      assert.equal(error.message, 'Detection cancelled')
+      assert.equal(referenceTokenRef.current, 5, 'invalidate results before rejecting the job')
+      cancelled += 1
+    } }
     const dependencies = {
-      referenceTokenRef, detectionEpochRef,
+      referenceTokenRef, detectionEpochRef, matchingWorkerRef, matchingWorkerRejectRef,
       selectingReference: state.selectingReference, editingReviewId: state.editingReviewId,
       ...Object.fromEntries(Object.keys(state).map(key => [
         `set${key[0].toUpperCase()}${key.slice(1)}`, value => { state[key] = value },
@@ -75,13 +125,19 @@ test('exiting auto-detect discards session drafts without changing recorded meas
     reset()
     assert.equal(referenceTokenRef.current, 5, phase)
     assert.equal(detectionEpochRef.current, 3, phase)
+    assert.equal(terminated, 1, phase)
+    assert.equal(cancelled, 1, phase)
+    assert.equal(matchingWorkerRef.current, null, phase)
+    assert.equal(matchingWorkerRejectRef.current, null, phase)
     assert.deepEqual(state, {
-      boxEditor: null, selectingReference: false, sporeReference: null, matchingBusy: false,
+      boxEditor: null, selectingReference: false, sporeReference: null, matchingBusy: false, mobileDetectionResultsOpen: false,
       detectionReview: null, detectionReviewError: null, editingReviewId: null,
-      recordingDetections: false, includeTentativeMeasurements: false, showRejectedOutlines: false,
-      manualStart: null, manualDraft: null, detecting: false, measurements, matchingSettings,
+      recordingDetections: false, rejectingDetection: false, includeTentativeMeasurements: false, showRejectedOutlines: false,
+      manualStart: null, manualDraft: null, detecting: false, measurements, matchingSettings, reviewRejections,
     }, phase)
     reset()
+    assert.equal(terminated, 1, 'repeated exits do not terminate a different worker')
+    assert.equal(cancelled, 1, 'repeated exits do not reject again')
     assert.equal(state.sporeReference, null, 'repeated exits remain safe')
   }
 })
@@ -89,7 +145,7 @@ test('exiting auto-detect discards session drafts without changing recorded meas
 test('loading and unloading images clear the complete pending auto-detect session', async () => {
   const declarations = new Map()
   function visit(node) {
-    if (ts.isVariableDeclaration(node) && ['resetAutoDetect', 'loadImage', 'unloadImage'].includes(node.name.getText(source))) {
+    if (ts.isVariableDeclaration(node) && ['resetAutoDetect', 'resetReviewRejections', 'loadImage', 'unloadImage'].includes(node.name.getText(source))) {
       declarations.set(node.name.getText(source), node.initializer.getText(source))
     }
     ts.forEachChild(node, visit)
@@ -104,6 +160,7 @@ test('loading and unloading images clear the complete pending auto-detect sessio
       sporeReference: {}, detectionReview: [{}], detectionReviewError: 'Review error',
       editingReviewId: 'candidate-1', boxEditor: {}, selectingReference: false,
       matchingBusy: true, recordingDetections: true,
+      rejectingDetection: true, reviewRejections: [{ box: {} }],
       includeTentativeMeasurements: true, showRejectedOutlines: true,
     }
     const referenceTokenRef = { current: 4 }
@@ -111,7 +168,9 @@ test('loading and unloading images clear the complete pending auto-detect sessio
       Image: class { naturalWidth = 600; naturalHeight = 400; constructor() { image = this } },
       MAX_IMAGE_RECORD_IMAGE_PIXELS: 40_000_000,
       imageLoadEpochRef: { current: 0 }, referenceTokenRef, detectionEpochRef: { current: 0 },
+      matchingWorkerRef: { current: null }, matchingWorkerRejectRef: { current: null },
       imageRef: { current: {} }, measurementGestureRef: { current: {} },
+      reviewRejectionsRef: { current: [...state.reviewRejections] },
       autoCircularCropAppliedRef: { current: true }, lastDetectionPointRef: { current: {} },
       selectingReference: false, editingReviewId: 'candidate-1',
       ...Object.fromEntries([...definitions.matchAll(/\b(set[A-Z]\w*)\(/g)].map(([, setter]) => [
@@ -129,10 +188,12 @@ test('loading and unloading images clear the complete pending auto-detect sessio
     for (const key of ['sporeReference', 'detectionReview', 'detectionReviewError', 'editingReviewId', 'boxEditor']) {
       assert.equal(state[key], null, `${action}: ${key}`)
     }
-    for (const key of ['selectingReference', 'matchingBusy', 'recordingDetections', 'includeTentativeMeasurements', 'showRejectedOutlines']) {
+    for (const key of ['selectingReference', 'matchingBusy', 'recordingDetections', 'rejectingDetection', 'includeTentativeMeasurements', 'showRejectedOutlines']) {
       assert.equal(state[key], false, `${action}: ${key}`)
     }
     assert.deepEqual(state.measurements, [], action)
+    assert.deepEqual(state.reviewRejections, [], `${action}: rejection profile cleared`)
+    assert.deepEqual(dependencies.reviewRejectionsRef.current, [], `${action}: worker rejection memory cleared`)
   }
 })
 
@@ -233,6 +294,76 @@ test('auto-detect precedes the detection settings and preview in visual and keyb
   assert.match(children[0].openingElement.getText(source), /auto-detect-button/)
   assert.match(children[1].getText(source), /detection-settings-title/)
   assert.match(children[1].getText(source), /detection-preview-open/)
+})
+
+test('auto-detect uses a single measured box but still asks for a manual reference without one', () => {
+  let start
+  function visit(node) {
+    if (ts.isVariableDeclaration(node) && node.name.getText(source) === 'startAutoDetect') start = node.initializer
+    ts.forEachChild(node, visit)
+  }
+  visit(source)
+  assert.ok(start)
+  const { outputText } = ts.transpileModule(`const start = ${start.getText(source)}`, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 },
+  })
+  const rect = { centerX: 30, centerY: 40, width: 20, height: 10, angle: 0 }
+  for (const [measurements, learnedExpected] of [
+    [[], false],
+    [[{ kind: 'distance' }], false],
+    [[{ kind: 'box', rect }], true],
+  ]) {
+    let reference = null
+    let selecting = false
+    const deps = {
+      calibration: {}, detecting: false, matchingBusy: false, isMobile: false, mobileDetectionStage: 'default', measurements, LEARNED_REFERENCE_MINIMUM,
+      resetAutoDetect() {}, setMobilePanel() {}, setTool() {}, setCalibrationDraft() {}, setStatus() {},
+      learnedReferenceBoxes: boxes => ({ rect: boxes[0], sampleRects: boxes, knownRects: boxes }),
+      setSporeReference: value => { reference = value },
+      setSelectingReference: value => { selecting = value },
+    }
+    new Function(...Object.keys(deps), `${outputText}; return start`)(...Object.values(deps))()
+    assert.equal(selecting, !learnedExpected)
+    if (learnedExpected) {
+      assert.equal(reference.source, 'learned')
+      assert.deepEqual(reference.sampleRects, [rect])
+      assert.deepEqual(reference.knownRects, [rect])
+    } else assert.equal(reference, null)
+  }
+})
+
+test('desktop multi-pipeline control updates settings and is hidden on mobile', () => {
+  let control
+  function visit(node) {
+    if (ts.isJsxElement(node) && node.openingElement.tagName.getText(source) === 'label') {
+      const className = node.openingElement.attributes.properties.find(attribute =>
+        ts.isJsxAttribute(attribute) && attribute.name.getText(source) === 'className')
+      const value = className?.initializer?.text ?? ''
+      if (value.split(' ').includes('learned-multi-pipeline-control')) control = node
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(source)
+  assert.ok(control)
+  const condition = control.parent.left.getText(source)
+  const visible = new Function('boxMeasurements', 'LEARNED_REFERENCE_MINIMUM', 'selectingReference', `return Boolean(${condition})`)
+  for (const count of [0, 1, 4]) {
+    assert.equal(visible(Array(count), LEARNED_REFERENCE_MINIMUM, false), count >= 1, `${count} boxes`)
+  }
+  assert.equal(visible([{}], LEARNED_REFERENCE_MINIMUM, true), false)
+  const input = control.children.find(ts.isJsxSelfClosingElement)
+  const checked = input.attributes.properties.find(attribute => attribute.name?.getText(source) === 'checked')
+  const onChange = input.attributes.properties.find(attribute => attribute.name?.getText(source) === 'onChange')
+  assert.equal(checked.initializer.expression.getText(source), '!!matchingSettings.multiPipeline')
+  const { outputText } = ts.transpileModule(`const change = ${onChange.initializer.expression.getText(source)}`, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 },
+  })
+  let settings = { multiPipeline: false, smoothing: 3 }
+  const change = new Function('setMatchingSettings', `${outputText}; return change`)(update => { settings = update(settings) })
+  change({ target: { checked: true } })
+  assert.deepEqual(settings, { multiPipeline: true, smoothing: 3 })
+  const css = readFileSync(new URL('../src/style.css', import.meta.url), 'utf8')
+  assert.match(css, /\.learned-multi-pipeline-control,\s*\.desktop-multi-pipeline-control\s*\{\s*display:\s*none;/)
 })
 
 test('box editor deletion removes only the saved measurement and is unavailable for drafts or references', () => {

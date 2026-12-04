@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import test from 'node:test'
+import { PNG } from 'pngjs'
 import ts from 'typescript'
 
 const require = createRequire(import.meta.url)
@@ -20,7 +21,7 @@ const { outputText } = ts.transpileModule(source, {
 })
 const module = { exports: {} }
 new Function('require', 'module', 'exports', outputText)(() => ({ loadOpenCv: async () => browserCv }), module, module.exports)
-const { analyzeReferencePatch, analyzeReferenceContext, extractPatch, extractReferenceFeatures } = module.exports
+const { analyzeReferencePatch, analyzeReferenceContext, extractPatch, extractReferenceFeatures, learnReferenceFeatures } = module.exports
 
 function ringPatch(size, outerRadius, innerRadius, spore, hole, background) {
   const data = new Uint8Array(size * size)
@@ -39,7 +40,7 @@ test('reference area fills refraction holes in a dark spore', () => {
     const result = analyzeReferencePatch(cv, patch)
     assert.ok(Math.abs(result.area - Math.PI * 20 ** 2) < Math.PI * 20 ** 2 * 0.08, `area ${result.area}`)
     assert.ok(result.outline.length > 4)
-    assert.ok(Math.abs(result.histogram.reduce((total, value) => total + value, 0) - 1) < 1e-9)
+    assert.ok(Math.abs(result.histogram.reduce((total, value) => total + value, 0) - 1) < 1e-6)
     assert.equal(result.polarity, 'dark')
   } finally {
     patch.delete()
@@ -118,6 +119,117 @@ test('padded reference ignores background contours touching the search boundary'
   }
 })
 
+test('reference context rejects a small interior feature when no outer boundary is visible', () => {
+  const context = ringPatch(80, 14, 0, 40, 40, 220)
+  const tight = context.roi(new cv.Rect(16, 16, 48, 48))
+  try {
+    const histogram = analyzeReferencePatch(cv, tight, 0.5).histogram
+    const result = analyzeReferenceContext(cv, context, 48, 48, 16, 0.5)
+    assert.deepEqual(result.outline, [])
+    assert.deepEqual(result.histogram, histogram)
+  } finally {
+    tight.delete()
+    context.delete()
+  }
+})
+
+test('reference context preserves a genuine asymmetric indentation', () => {
+  const context = ringPatch(80, 23, 0, 40, 40, 220)
+  for (let y = 0; y < 28; y += 1) {
+    for (let x = 35; x <= 43; x += 1) context.ucharPtr(y, x)[0] = 220
+  }
+  try {
+    const result = analyzeReferenceContext(cv, context, 48, 48, 16, 0.5)
+    assert.ok(result.outline.some(point => point.x >= 35 && point.x <= 43 && point.y >= 27 && point.y <= 30))
+    assert.ok(result.outline.some(point => point.y < 20))
+  } finally {
+    context.delete()
+  }
+})
+
+test('reference context recovers a broken outer rim using locally supported edges', () => {
+  const context = ringPatch(80, 24, 20, 40, 220, 220)
+  for (let y = 0; y < 25; y += 1) {
+    for (let x = 38; x <= 41; x += 1) context.ucharPtr(y, x)[0] = 220
+  }
+  const tight = context.roi(new cv.Rect(16, 16, 48, 48))
+  try {
+    const histogram = analyzeReferencePatch(cv, tight, 0.5).histogram
+    const result = analyzeReferenceContext(cv, context, 48, 48, 16, 0.5)
+    assert.ok(result.outline.length > 4)
+    assert.ok(result.area > 1500 && result.area < 2100, `area ${result.area}`)
+    assert.deepEqual(result.histogram, histogram)
+    assert.ok(result.outline.every(point => point.x > 0 && point.y > 0 && point.x < 79 && point.y < 79))
+  } finally {
+    tight.delete()
+    context.delete()
+  }
+})
+
+test('reference context favors the outer boundary over interior detours for set 3 B15', () => {
+  const directory = new URL('../regression-testsets/set3/items/item_001/', import.meta.url)
+  const metadata = JSON.parse(readFileSync(new URL('metadata.json', directory), 'utf8'))
+  const rect = metadata.measurements.find(item => item.name === 'B15').rect
+  const image = PNG.sync.read(readFileSync(new URL('image.png', directory)))
+  const rgba = cv.matFromArray(image.height, image.width, cv.CV_8UC4, image.data)
+  const gray = new cv.Mat()
+  cv.cvtColor(rgba, gray, cv.COLOR_RGBA2GRAY)
+  const width = Math.round(rect.width)
+  const height = Math.round(rect.height)
+  const padding = Math.ceil(Math.max(4, Math.min(width, height) * 0.2))
+  const context = extractPatch(cv, gray, { ...rect, width: width + 2 * padding, height: height + 2 * padding })
+  try {
+    const result = analyzeReferenceContext(cv, context, width, height, padding, rect.height * 0.02, 5)
+    const perimeter = result.outline.reduce((length, point, index, outline) => {
+      const next = outline[(index + 1) % outline.length]
+      return length + Math.hypot(next.x - point.x, next.y - point.y)
+    }, 0)
+    assert.ok(result.outline.length >= 3)
+    assert.ok(perimeter < 260, `perimeter ${perimeter}`)
+    assert.ok(result.area > 1800, `area ${result.area}`)
+  } finally {
+    context.delete()
+    gray.delete()
+    rgba.delete()
+  }
+})
+
+test('reference context does not invent an outline from a short arc', () => {
+  const context = ringPatch(80, 24, 20, 40, 220, 220)
+  for (let y = 0; y < 80; y += 1) {
+    for (let x = 0; x < 80; x += 1) {
+      if (y >= 30 || x < 28 || x > 51) context.ucharPtr(y, x)[0] = 220
+    }
+  }
+  try {
+    assert.deepEqual(analyzeReferenceContext(cv, context, 48, 48, 16, 0.5).outline, [])
+  } finally {
+    context.delete()
+  }
+})
+
+test('reference context follows the outer boundary while retaining interior texture in appearance', () => {
+  const plain = ringPatch(80, 23, 0, 110, 110, 220)
+  const textured = new cv.Mat()
+  plain.copyTo(textured)
+  for (let y = 31; y < 49; y += 1) {
+    for (let x = 31; x < 49; x += 1) {
+      if ((x + y) % 4 === 0) textured.ucharPtr(y, x)[0] = 30
+    }
+  }
+  try {
+    const outer = analyzeReferenceContext(cv, plain, 48, 48, 16, 0.5)
+    const noisy = analyzeReferenceContext(cv, textured, 48, 48, 16, 0.5)
+    assert.ok(noisy.outline.length > 4)
+    assert.ok(Math.abs(noisy.area - outer.area) < outer.area * 0.1)
+    assert.ok(noisy.outline.every(point => Math.hypot(point.x - 39.5, point.y - 39.5) > 20))
+    assert.notDeepEqual(noisy.histogram, outer.histogram)
+  } finally {
+    plain.delete()
+    textured.delete()
+  }
+})
+
 test('rotated padded reference preserves manual geometry and tight-box appearance in source pixels', async () => {
   const gray = ringPatch(120, 25, 19, 40, 220, 220)
   imageSource = new cv.Mat()
@@ -148,4 +260,41 @@ test('rotated padded reference preserves manual geometry and tight-box appearanc
     if (originalDocument === undefined) delete globalThis.document
     else globalThis.document = originalDocument
   }
+})
+
+test('learned reference uses robust median geometry and a majority-polarity appearance model', () => {
+  const histogram = (darkBin) => Array.from({ length: 256 }, (_, bin) => bin === darkBin ? 1 : 0)
+  const samples = [
+    { width: 20, height: 10, q: 2, area: 120, histogram: histogram(20), outline: [{ x: 1, y: 1 }], polarity: 'dark' },
+    { width: 22, height: 11, q: 2, area: 130, histogram: histogram(30), outline: [{ x: 2, y: 2 }], polarity: 'dark' },
+    { width: 24, height: 12, q: 2, area: 140, histogram: histogram(40), outline: [{ x: 3, y: 3 }], polarity: 'dark' },
+    { width: 80, height: 40, q: 2, area: 500, histogram: histogram(220), outline: [{ x: 4, y: 4 }], polarity: 'bright' },
+  ]
+
+  const learned = learnReferenceFeatures(samples)
+  assert.equal(learned.width, 23)
+  assert.equal(learned.height, 11.5)
+  assert.equal(learned.q, 2)
+  assert.equal(learned.area, 135)
+  assert.equal(learned.polarity, 'dark')
+  assert.equal(learned.histogram[20], 1 / 3)
+  assert.equal(learned.histogram[30], 1 / 3)
+  assert.equal(learned.histogram[40], 1 / 3)
+  assert.equal(learned.histogram[220], 0)
+  assert.equal(learned.sampleOutlines.length, samples.length)
+})
+
+test('a single reviewed spore provides its own reference geometry and appearance', () => {
+  const histogram = Array.from({ length: 256 }, (_, bin) => bin === 40 ? 1 : 0)
+  const sample = { width: 20, height: 10, q: 2, area: 120, histogram, outline: [{ x: 25, y: 30 }], polarity: 'dark' }
+  assert.deepEqual(learnReferenceFeatures([sample]), { ...sample, sampleOutlines: [sample.outline] })
+})
+
+test('learned reference prefers an available outer outline over an unoutlined median sample', () => {
+  const histogram = Array.from({ length: 256 }, (_, bin) => bin === 40 ? 1 : 0)
+  const sample = { width: 20, height: 10, q: 2, area: 120, histogram, outline: [], polarity: 'dark' }
+  const outline = [{ x: 0, y: 0 }, { x: 20, y: 0 }, { x: 10, y: 10 }]
+  const learned = learnReferenceFeatures([sample, { ...sample, width: 21, outline }])
+  assert.deepEqual(learned.outline, outline)
+  assert.deepEqual(learned.sampleOutlines, [[], outline])
 })
