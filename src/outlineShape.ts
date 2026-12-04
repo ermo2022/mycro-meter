@@ -39,6 +39,13 @@ const INIT_ROTATIONS = 8
 
 type Pose = { x: number; y: number; angle: number; scale: number }
 
+export function outlineThumbnailPoints(points: readonly GeometryPoint[]) {
+  const maxX = Math.max(...points.map((point) => Math.abs(point.x)))
+  const maxY = Math.max(...points.map((point) => Math.abs(point.y)))
+  const scale = Math.min(42 / maxX, 22 / maxY)
+  return [...points, points[0]].map((point) => `${50 + point.x * scale},${30 + point.y * scale}`).join(' ')
+}
+
 function polygonLength(points: readonly GeometryPoint[]) {
   let length = 0
   for (let index = 0; index < points.length; index += 1) {
@@ -125,13 +132,49 @@ function radialProfile(outline: readonly GeometryPoint[]): number[] | undefined 
       if (!Number.isNaN(neighbour)) { profile[bin] = neighbour; break }
     }
   }
-  return profile
+  return profile.map((value, bin) => {
+    const filtered = median([profile[(bin + BINS - 1) % BINS], value, profile[(bin + 1) % BINS]])
+    return Math.abs(value - filtered) > Math.max(1, value * 0.04) ? filtered : value
+  })
 }
 
-function variants(profile: number[]) {
-  const mirrored = profile.map((_, bin) => profile[(BINS - bin) % BINS])
-  const rotate = (values: number[], shift: number) => values.map((_, bin) => values[(bin + shift) % BINS])
-  return [profile, rotate(profile, BINS / 2), mirrored, rotate(mirrored, BINS / 2)]
+export function normalizedShapeProfile(outline: readonly GeometryPoint[]): number[] | undefined {
+  const profile = radialProfile(outline)
+  if (!profile) return undefined
+  const mean = profile.reduce((sum, value) => sum + value, 0) / profile.length
+  return mean > 0 ? profile.map((value) => value / mean) : undefined
+}
+
+function alignedShapeProfile(reference: readonly number[], candidate: readonly number[], allowReflection = true) {
+  if (reference.length !== BINS || candidate.length !== BINS) throw new Error('Invalid shape profile')
+  let best = Infinity
+  let bestShift = 0
+  let bestMirrored = false
+  for (let shift = 0; shift < BINS; shift += 1) {
+    let direct = 0
+    let mirrored = 0
+    for (let index = 0; index < BINS; index += 1) {
+      direct += Math.abs(reference[index] - candidate[(index + shift) % BINS])
+      mirrored += Math.abs(reference[index] - candidate[(BINS + shift - index) % BINS])
+    }
+    if (direct < best) { best = direct; bestShift = shift; bestMirrored = false }
+    if (allowReflection && mirrored < best) { best = mirrored; bestShift = shift; bestMirrored = true }
+  }
+  return {
+    distance: best / BINS,
+    profile: reference.map((_, index) => candidate[(BINS + bestShift + (bestMirrored ? -index : index)) % BINS]),
+  }
+}
+
+export function shapeProfileSimilarity(reference: readonly number[], candidate: readonly number[]) {
+  return Math.exp(-3 * alignedShapeProfile(reference, candidate).distance)
+}
+
+export function combineShapeProfiles(reference: readonly number[], others: readonly (readonly number[])[]) {
+  if (!others.length) return [...reference]
+  const aligned = others.map((profile) => alignedShapeProfile(reference, profile).profile)
+  return reference.map((value, index) =>
+    (value + aligned.reduce((sum, profile) => sum + profile[index], 0) / aligned.length) / 2)
 }
 
 /** Builds a consensus outline: per-angle median of all reviewed outlines with their disagreement as spread. */
@@ -139,9 +182,12 @@ export function buildShapeTemplate(outlines: readonly (readonly GeometryPoint[])
   const profiles = outlines.map((outline) => radialProfile(outline)).filter((profile): profile is number[] => !!profile)
   if (!profiles.length) return undefined
   const aligned = [profiles[0]]
+  const firstMean = profiles[0].reduce((sum, value) => sum + value, 0) / BINS
+  const normalizedFirst = profiles[0].map((value) => value / firstMean)
   for (const profile of profiles.slice(1)) {
-    const difference = (candidate: number[]) => candidate.reduce((sum, value, bin) => sum + Math.abs(value - profiles[0][bin]), 0)
-    aligned.push(variants(profile).reduce((best, candidate) => difference(candidate) < difference(best) ? candidate : best))
+    const mean = profile.reduce((sum, value) => sum + value, 0) / BINS
+    const normalized = profile.map((value) => value / mean)
+    aligned.push(alignedShapeProfile(normalizedFirst, normalized, false).profile.map((value) => value * mean))
   }
   const radii: number[] = []
   const spread: number[] = []

@@ -57,6 +57,7 @@
     "convexHull",
     "convexityDefects",
     "cvtColor",
+    "dilate",
     "distanceTransform",
     "drawContours",
     "fastNlMeansDenoising",
@@ -83,5 +84,5 @@
     "watershed"
   ],
   "buildFingerprint": "34f43e79abafa0873210f97d40962d65eb2a9adfe918f3f1d3683abb10eeafbd",
-  "binarySha256": "46582e5e0264686ba00e2573ced6d1ef8055a8d03b58eb3f4b0eb7ed225ba0fa"
+  "binarySha256": "e00e62a3bcdcf9abae702ac5971fab11bfe02a2887012cf8ef423ede2430eb70"
 }

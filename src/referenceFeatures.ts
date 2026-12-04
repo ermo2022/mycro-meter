@@ -61,7 +61,8 @@ export function learnReferenceFeatures(samples: readonly ReferenceFeatures[]): R
   const height = median(samples.map((sample) => sample.height))
   const q = width / height
   const area = median(samples.map((sample) => sample.area))
-  const representative = samples.reduce((closest, sample) =>
+  const outlinedSamples = samples.filter((sample) => sample.outline.length >= 3)
+  const representative = (outlinedSamples.length ? outlinedSamples : samples).reduce((closest, sample) =>
     Math.abs(Math.log(sample.width / width)) + Math.abs(Math.log(sample.height / height))
       < Math.abs(Math.log(closest.width / width)) + Math.abs(Math.log(closest.height / height))
       ? sample
@@ -189,9 +190,9 @@ export function analyzeReferenceContext(cv: OpenCv, gray: CvMat, width: number, 
   const mask = new cv.Mat()
   const contours = new cv.MatVector()
   const hierarchy = new cv.Mat()
-  const hull = new cv.Mat()
   const kernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(3, 3))
   let bestScore = -Infinity
+  let bestPerimeterRatio = 0
   let best: Pick<PatchFeatures, 'area' | 'outline'> | undefined
   try {
     if (smoothingSigma === 0) gray.copyTo(body)
@@ -200,12 +201,7 @@ export function analyzeReferenceContext(cv: OpenCv, gray: CvMat, width: number, 
     const center = new cv.Point(gray.cols / 2 - 0.5, gray.rows / 2 - 0.5)
     const blockSize = Math.max(11, 2 * Math.round(width) + 1)
     const otsu = cv.threshold(body, mask, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU)
-    for (const method of ['otsu-dark', 'otsu-bright', 'adaptive-dark', 'adaptive-bright', 'edges']) {
-      if (method === 'edges') cv.Canny(body, mask, otsu * 0.5, otsu)
-      else if (method.startsWith('adaptive')) cv.adaptiveThreshold(body, mask, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, method === 'adaptive-dark' ? cv.THRESH_BINARY_INV : cv.THRESH_BINARY, blockSize, method === 'adaptive-dark' ? 10 - sensitivity : sensitivity)
-      else cv.threshold(body, mask, otsu, 255, method === 'otsu-dark' ? cv.THRESH_BINARY_INV : cv.THRESH_BINARY)
-      cv.morphologyEx(mask, mask, cv.MORPH_CLOSE, kernel)
-      cv.findContours(mask, contours, hierarchy, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE)
+    const considerContours = (edgeSupport?: CvMat, contourMask?: CvMat) => {
       for (let index = 0; index < contours.size(); index += 1) {
         const contour = contours.get(index)
         try {
@@ -214,32 +210,87 @@ export function analyzeReferenceContext(cv: OpenCv, gray: CvMat, width: number, 
           if (cv.pointPolygonTest(contour, center, false) < 0) continue
           const widthRatio = bounds.width / width
           const heightRatio = bounds.height / height
-          if (widthRatio < 0.65 || widthRatio > 1.3 || heightRatio < 0.65 || heightRatio > 1.3) continue
+          if (widthRatio < 0.8 || widthRatio > 1.3 || heightRatio < 0.8 || heightRatio > 1.3) continue
           const area = cv.contourArea(contour)
-          cv.convexHull(contour, hull)
-          const hullArea = cv.contourArea(hull)
-          if (area <= 0 || hullArea <= 0) continue
+          if (area <= 0) continue
           const offset = Math.hypot((bounds.x + (bounds.width - 1) / 2 - center.x) / width, (bounds.y + (bounds.height - 1) / 2 - center.y) / height)
-          const score = area / hullArea - Math.abs(Math.log(widthRatio)) - Math.abs(Math.log(heightRatio)) - offset
+          const points = contour.data32S
+          let length = 0
+          for (let point = 0; point < points.length; point += 2) {
+            const next = (point + 2) % points.length
+            length += Math.hypot(points[next] - points[point], points[next + 1] - points[point + 1])
+          }
+          const perimeterRatio = length / (2 * (bounds.width + bounds.height))
+          const score = -Math.abs(Math.log(widthRatio)) - Math.abs(Math.log(heightRatio)) - offset
+            - 0.3 * Math.max(0, perimeterRatio - 1.15)
           if (score <= bestScore) continue
+          if (edgeSupport && contourMask) {
+            if (widthRatio > 1.15 || heightRatio > 1.15 || area < width * height * 0.3) continue
+            contourMask.setTo(new cv.Scalar(0))
+            cv.drawContours(contourMask, contours, index, new cv.Scalar(255), 1)
+            const contourPixels = contourMask.data
+            const supportPixels = edgeSupport.data
+            let supported = 0
+            let perimeter = 0
+            for (let pixel = 0; pixel < contourPixels.length; pixel += 1) {
+              if (!contourPixels[pixel]) continue
+              perimeter += 1
+              if (supportPixels[pixel]) supported += 1
+            }
+            if (!perimeter || supported / perimeter < 0.65) continue
+          }
           bestScore = score
+          bestPerimeterRatio = perimeterRatio
           const outline: GeometryPoint[] = []
-          for (let point = 0; point < contour.data32S.length; point += 2) outline.push({ x: contour.data32S[point], y: contour.data32S[point + 1] })
+          const outlinePoints = contour.data32S
+          for (let point = 0; point < outlinePoints.length; point += 2) outline.push({ x: outlinePoints[point], y: outlinePoints[point + 1] })
           best = { area, outline }
         } finally {
           contour.delete()
         }
       }
     }
-    return best ? { ...original, ...best } : {
-      ...original, outline: original.outline.map((point) => ({ x: point.x + padding, y: point.y + padding })),
+    for (const method of ['otsu-dark', 'otsu-bright', 'adaptive-dark', 'adaptive-bright', 'edges']) {
+      if (method === 'edges') cv.Canny(body, mask, otsu * 0.5, otsu)
+      else if (method.startsWith('adaptive')) cv.adaptiveThreshold(body, mask, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, method === 'adaptive-dark' ? cv.THRESH_BINARY_INV : cv.THRESH_BINARY, blockSize, method === 'adaptive-dark' ? 10 - sensitivity : sensitivity)
+      else cv.threshold(body, mask, otsu, 255, method === 'otsu-dark' ? cv.THRESH_BINARY_INV : cv.THRESH_BINARY)
+      cv.morphologyEx(mask, mask, cv.MORPH_CLOSE, kernel)
+      cv.findContours(mask, contours, hierarchy, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE)
+      considerContours()
     }
+    if ((!best || bestPerimeterRatio > 1.15) && otsu > 0) {
+      const edges = new cv.Mat()
+      const edgeSupport = new cv.Mat()
+      const contourMask = cv.Mat.zeros(gray.rows, gray.cols, cv.CV_8UC1)
+      const maxKernel = Math.min(7, 2 * Math.floor(Math.min(width, height) * 0.08) + 1)
+      try {
+        for (const factor of [0.25, 0.5, 0.75, 1, 1.25]) {
+          const high = Math.min(255, otsu * factor)
+          cv.Canny(body, edges, high * 0.5, high)
+          cv.dilate(edges, edgeSupport, kernel)
+          for (let size = 3; size <= maxKernel; size += 2) {
+            const closingKernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(size, size))
+            try {
+              cv.morphologyEx(edges, mask, cv.MORPH_CLOSE, closingKernel)
+            } finally {
+              closingKernel.delete()
+            }
+            cv.findContours(mask, contours, hierarchy, cv.RETR_LIST, cv.CHAIN_APPROX_SIMPLE)
+            considerContours(edgeSupport, contourMask)
+          }
+        }
+      } finally {
+        edges.delete()
+        edgeSupport.delete()
+        contourMask.delete()
+      }
+    }
+    return best ? { ...original, ...best } : { ...original, outline: [] }
   } finally {
     body.delete()
     mask.delete()
     contours.delete()
     hierarchy.delete()
-    hull.delete()
     kernel.delete()
   }
 }

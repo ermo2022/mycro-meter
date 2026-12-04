@@ -44,6 +44,40 @@ test('box labels automatically report the longer dimension first', () => {
   assert.equal(formatBoxDimensionsText(80, 120), '120 × 80 px')
 })
 
+test('summary outline is scaled proportionally and belongs to the current image', () => {
+  let initializer
+  let currentOutline
+  function visit(node) {
+    if (ts.isVariableDeclaration(node) && node.name.getText(source) === 'summaryOutlinePoints') initializer = node.initializer
+    if (ts.isVariableDeclaration(node) && node.name.getText(source) === 'currentSummaryOutline') currentOutline = node.initializer
+    ts.forEachChild(node, visit)
+  }
+  visit(source)
+  assert.ok(initializer && ts.isCallExpression(initializer) && currentOutline)
+  const outlineModule = { exports: {} }
+  const compiledOutline = ts.transpileModule(readFileSync(new URL('../src/outlineShape.ts', import.meta.url), 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText
+  new Function('require', 'module', 'exports', compiledOutline)(() => ({}), outlineModule, outlineModule.exports)
+  const callback = initializer.arguments[0].getText(source)
+  const { outputText } = ts.transpileModule(`const currentSummaryOutline = ${currentOutline.getText(source)}; const points = ${callback}`, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 },
+  })
+  const render = new Function('summaryOutline', 'imageUrl', 'imageId', 'outlineMeasurementKey', 'outlineThumbnailPoints', `${outputText}; return points()`)
+  const renderOutline = (outline, url, id, key = 'boxes-a') => render(outline, url, id, key, outlineModule.exports.outlineThumbnailPoints)
+  const outline = { imageUrl: 'image-a', imageId: 'a', measurementKey: 'boxes-a', points: [
+    { x: -10, y: -5 }, { x: 10, y: -5 }, { x: 10, y: 5 }, { x: -10, y: 5 },
+  ] }
+  assert.equal(renderOutline(null, 'image-a', 'a'), undefined)
+  assert.equal(renderOutline(outline, 'image-b', 'a'), undefined)
+  assert.equal(renderOutline(outline, 'image-a', 'b'), undefined)
+  assert.equal(renderOutline(outline, 'image-a', 'a', 'boxes-b'), undefined)
+  const points = renderOutline(outline, 'image-a', 'a').split(' ').map(point => point.split(',').map(Number))
+  assert.deepEqual(points[0], points.at(-1))
+  assert.equal((points[1][0] - points[0][0]) / (points[2][1] - points[1][1]), 2)
+  assert.ok(points.every(([x, y]) => x >= 0 && x <= 100 && y >= 0 && y <= 60))
+})
+
 test('exiting auto-detect discards session drafts without changing recorded measurements or tuning', () => {
   let reset
   function visit(node) {
@@ -63,7 +97,7 @@ test('exiting auto-detect discards session drafts without changing recorded meas
     const state = {
       boxEditor: phase === 'selecting' || phase === 'editing' ? {} : null,
       selectingReference: phase === 'selecting',
-      sporeReference: {}, matchingBusy: phase === 'matching',
+      sporeReference: {}, matchingBusy: phase === 'matching', mobileDetectionResultsOpen: true,
       detectionReview: [{}], detectionReviewError: 'Review error',
       editingReviewId: phase === 'editing' ? 'candidate-1' : null,
       recordingDetections: false, rejectingDetection: true, includeTentativeMeasurements: true, showRejectedOutlines: true,
@@ -96,7 +130,7 @@ test('exiting auto-detect discards session drafts without changing recorded meas
     assert.equal(matchingWorkerRef.current, null, phase)
     assert.equal(matchingWorkerRejectRef.current, null, phase)
     assert.deepEqual(state, {
-      boxEditor: null, selectingReference: false, sporeReference: null, matchingBusy: false,
+      boxEditor: null, selectingReference: false, sporeReference: null, matchingBusy: false, mobileDetectionResultsOpen: false,
       detectionReview: null, detectionReviewError: null, editingReviewId: null,
       recordingDetections: false, rejectingDetection: false, includeTentativeMeasurements: false, showRejectedOutlines: false,
       manualStart: null, manualDraft: null, detecting: false, measurements, matchingSettings, reviewRejections,
@@ -282,7 +316,7 @@ test('auto-detect uses a single measured box but still asks for a manual referen
     let reference = null
     let selecting = false
     const deps = {
-      calibration: {}, detecting: false, matchingBusy: false, measurements, LEARNED_REFERENCE_MINIMUM,
+      calibration: {}, detecting: false, matchingBusy: false, isMobile: false, mobileDetectionStage: 'default', measurements, LEARNED_REFERENCE_MINIMUM,
       resetAutoDetect() {}, setMobilePanel() {}, setTool() {}, setCalibrationDraft() {}, setStatus() {},
       learnedReferenceBoxes: boxes => ({ rect: boxes[0], sampleRects: boxes, knownRects: boxes }),
       setSporeReference: value => { reference = value },
@@ -298,46 +332,38 @@ test('auto-detect uses a single measured box but still asks for a manual referen
   }
 })
 
-test('multi-pipeline controls share settings and the mobile control is in the More menu', () => {
-  const controls = new Map()
+test('desktop multi-pipeline control updates settings and is hidden on mobile', () => {
+  let control
   function visit(node) {
     if (ts.isJsxElement(node) && node.openingElement.tagName.getText(source) === 'label') {
       const className = node.openingElement.attributes.properties.find(attribute =>
         ts.isJsxAttribute(attribute) && attribute.name.getText(source) === 'className')
       const value = className?.initializer?.text ?? ''
-      for (const name of ['learned-multi-pipeline-control', 'mobile-menu-multi-pipeline-control']) {
-        if (value.split(' ').includes(name)) controls.set(name, node)
-      }
+      if (value.split(' ').includes('learned-multi-pipeline-control')) control = node
     }
     ts.forEachChild(node, visit)
   }
   visit(source)
-  for (const [name, control] of controls) {
-    const condition = control.parent.left.getText(source)
-    const visible = new Function('boxMeasurements', 'LEARNED_REFERENCE_MINIMUM', 'selectingReference', 'calibration', `return Boolean(${condition})`)
-    for (const count of [0, 1, 4]) {
-      assert.equal(visible(Array(count), LEARNED_REFERENCE_MINIMUM, false, {}), name === 'mobile-menu-multi-pipeline-control' || count >= 1, `${name}: ${count} boxes`)
-    }
-    if (name === 'mobile-menu-multi-pipeline-control') {
-      assert.equal(visible([], LEARNED_REFERENCE_MINIMUM, false, null), false)
-      let ancestor = control.parent
-      while (ancestor && !(ts.isJsxElement(ancestor) && ancestor.openingElement.tagName.getText(source) === 'div' &&
-        ancestor.openingElement.attributes.properties.some(attribute => ts.isJsxAttribute(attribute) && attribute.name.getText(source) === 'id' && attribute.initializer?.text === 'topbar-actions'))) ancestor = ancestor.parent
-      assert.ok(ancestor, 'mobile toggle belongs to the More menu')
-    }
-    const input = control.children.find(ts.isJsxSelfClosingElement)
-    const checked = input.attributes.properties.find(attribute => attribute.name?.getText(source) === 'checked')
-    const onChange = input.attributes.properties.find(attribute => attribute.name?.getText(source) === 'onChange')
-    assert.equal(checked.initializer.expression.getText(source), '!!matchingSettings.multiPipeline')
-    const { outputText } = ts.transpileModule(`const change = ${onChange.initializer.expression.getText(source)}`, {
-      compilerOptions: { target: ts.ScriptTarget.ES2022 },
-    })
-    let settings = { multiPipeline: false, smoothing: 3 }
-    const change = new Function('setMatchingSettings', `${outputText}; return change`)(update => { settings = update(settings) })
-    change({ target: { checked: true } })
-    assert.deepEqual(settings, { multiPipeline: true, smoothing: 3 })
+  assert.ok(control)
+  const condition = control.parent.left.getText(source)
+  const visible = new Function('boxMeasurements', 'LEARNED_REFERENCE_MINIMUM', 'selectingReference', `return Boolean(${condition})`)
+  for (const count of [0, 1, 4]) {
+    assert.equal(visible(Array(count), LEARNED_REFERENCE_MINIMUM, false), count >= 1, `${count} boxes`)
   }
-  assert.equal(controls.size, 2)
+  assert.equal(visible([{}], LEARNED_REFERENCE_MINIMUM, true), false)
+  const input = control.children.find(ts.isJsxSelfClosingElement)
+  const checked = input.attributes.properties.find(attribute => attribute.name?.getText(source) === 'checked')
+  const onChange = input.attributes.properties.find(attribute => attribute.name?.getText(source) === 'onChange')
+  assert.equal(checked.initializer.expression.getText(source), '!!matchingSettings.multiPipeline')
+  const { outputText } = ts.transpileModule(`const change = ${onChange.initializer.expression.getText(source)}`, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 },
+  })
+  let settings = { multiPipeline: false, smoothing: 3 }
+  const change = new Function('setMatchingSettings', `${outputText}; return change`)(update => { settings = update(settings) })
+  change({ target: { checked: true } })
+  assert.deepEqual(settings, { multiPipeline: true, smoothing: 3 })
+  const css = readFileSync(new URL('../src/style.css', import.meta.url), 'utf8')
+  assert.match(css, /\.learned-multi-pipeline-control,\s*\.desktop-multi-pipeline-control\s*\{\s*display:\s*none;/)
 })
 
 test('box editor deletion removes only the saved measurement and is unavailable for drafts or references', () => {

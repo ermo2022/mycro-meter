@@ -1,13 +1,18 @@
-import { useEffect, useRef, useState, type MouseEvent } from 'react'
+import { useEffect, useMemo, useRef, useState, type MouseEvent } from 'react'
 import { Trash2 } from 'lucide-react'
 import { boxBounds, boxCorners, type OrientedBox } from './boxGeometry'
 import type { Point } from './measurementCsv'
-import type { RejectionSimilarity } from './sporeMatching'
+import { appearanceSimilarityPercent, type RejectionSimilarity } from './sporeMatching'
+import type { ConfidenceCandidate } from './detectionConfidence'
 
 export type DetectionReviewItem = OrientedBox & {
   id: string
   recovery?: 'contrast' | 'rim' | 'relaxed' | 'shape'
   source?: 'direct' | 'watershed'
+  distance?: number
+  relativeDistance?: number
+  confidenceCandidate?: ConfidenceCandidate
+  confidence?: number
   rejectionSimilarity?: RejectionSimilarity
 }
 
@@ -47,17 +52,33 @@ export function DetectionReviewDialog({
   const busyRef = useRef(busy)
   const editFocusRef = useRef<HTMLElement | null>(null)
   const candidateEditRefs = useRef(new Map<string, HTMLButtonElement>())
-  const [selectedId, setSelectedId] = useState(detections[0]?.id ?? '')
+  const sortedDetections = useMemo(() => detections
+    .map((detection, index) => ({ detection, index }))
+    .sort((first, second) => {
+      const firstIsReference = first.detection.id === 'reference-spore'
+      const secondIsReference = second.detection.id === 'reference-spore'
+      if (firstIsReference !== secondIsReference) return firstIsReference ? -1 : 1
+      const firstAppearance = first.detection.distance === undefined ? -1 : appearanceSimilarityPercent(first.detection.distance)
+      const secondAppearance = second.detection.distance === undefined ? -1 : appearanceSimilarityPercent(second.detection.distance)
+      return (second.detection.confidence ?? -1) - (first.detection.confidence ?? -1)
+        || secondAppearance - firstAppearance
+        || first.index - second.index
+    }), [detections])
+  const [selectedId, setSelectedId] = useState(sortedDetections[0]?.detection.id ?? '')
 
   onCancelRef.current = onCancel
   editingRef.current = editing
   busyRef.current = busy
 
   useEffect(() => {
+    if (!detections.length && !busy) onCancelRef.current()
+  }, [detections.length, busy])
+
+  useEffect(() => {
     if (!detections.some((detection) => detection.id === selectedId)) {
-      setSelectedId(detections[0]?.id ?? '')
+      setSelectedId(sortedDetections[0]?.detection.id ?? '')
     }
-  }, [detections, selectedId])
+  }, [detections, selectedId, sortedDetections])
 
   useEffect(() => {
     if (!editing) {
@@ -117,12 +138,14 @@ export function DetectionReviewDialog({
   }
 
   const handleRemove = async (id: string, index: number) => {
-    const next = detections[index + 1] ?? detections[index - 1]
+    const next = sortedDetections[index + 1]?.detection ?? sortedDetections[index - 1]?.detection
     if (!await onRemove(id)) return
     if (next) setSelectedId(next.id)
     window.requestAnimationFrame(() => {
-      if (next) candidateEditRefs.current.get(next.id)?.focus()
-      else closeButtonRef.current?.focus()
+      const target = (next && candidateEditRefs.current.get(next.id))
+        ?? dialogRef.current?.querySelector<HTMLButtonElement>('.detection-review-image-edit:not(:disabled)')
+        ?? closeButtonRef.current
+      target?.focus()
     })
   }
 
@@ -138,6 +161,8 @@ export function DetectionReviewDialog({
           <div>
             <h2 id="detection-review-title">{t('Review detected spores')}</h2>
             <p>{t('Click a spore image to resize or rotate its box. Rejected detections stay excluded for this image until cleared.')}</p>
+            <p>{t('Confidence is an image-specific estimate, not a calibrated probability. Scores describe the original detection and update when candidates are rejected.')}</p>
+            <p>{t('Candidates are ordered by confidence, then appearance match, highest first.')}</p>
           </div>
           <button ref={closeButtonRef} className="box-editor-close" type="button" aria-label={t('Cancel review')} disabled={busy} onClick={onCancel}>×</button>
         </header>
@@ -146,7 +171,7 @@ export function DetectionReviewDialog({
             <h3>{t('Detected spores')} <span>{detections.length}</span></h3>
             {detections.length ? (
               <div className="detection-review-grid">
-                {detections.map((detection, index) => (
+                {sortedDetections.map(({ detection, index }, sortedIndex) => (
                   <article
                     key={detection.id}
                     className={`detection-review-card ${detection.id === selectedId ? 'is-selected' : ''}`}
@@ -180,6 +205,9 @@ export function DetectionReviewDialog({
                     <div className="detection-review-card-detail">
                       <strong>{labelFor(detection, index)}</strong>
                       <small>{formatDimensions(detection)}</small>
+                      {detection.confidence !== undefined && <small>{t('Estimated confidence: {percent}%', { percent: detection.confidence })}</small>}
+                      {detection.distance !== undefined && <small>{t('Appearance match: {percent}%', { percent: appearanceSimilarityPercent(detection.distance) })}</small>}
+                      {detection.relativeDistance !== undefined && <small>{t('Contrast-relative match: {percent}%', { percent: appearanceSimilarityPercent(detection.relativeDistance) })}</small>}
                       {detection.rejectionSimilarity && <small className="rejection-profile-warning">{t('Similar to rejected examples · review carefully')}</small>}
                     </div>
                     <div className="detection-review-card-actions">
@@ -189,7 +217,7 @@ export function DetectionReviewDialog({
                         disabled={busy}
                         aria-label={t('Remove {name}', { name: labelFor(detection, index) })}
                         title={t('Remove {name}', { name: labelFor(detection, index) })}
-                        onClick={() => void handleRemove(detection.id, index)}
+                        onClick={() => void handleRemove(detection.id, sortedIndex)}
                       >
                         <Trash2 size={15} aria-hidden="true" />
                         {t(detection.id === 'reference-spore' ? 'Delete' : 'Reject')}

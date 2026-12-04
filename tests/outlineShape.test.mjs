@@ -20,6 +20,26 @@ const samples = [ellipse(50, 50, 24, 12, 0.3), ellipse(200, 90, 25, 12, 1.2), el
 const template = buildShapeTemplate(samples)
 const options = { scale: 1, shortSide: 24 }
 
+test('asymmetric outlines align by rotation even when their principal axes disagree', () => {
+  const outline = (axisNoise, angle) => Array.from({ length: 192 }, (_, index) => {
+    const theta = index * 2 * Math.PI / 192
+    const radius = 20 * (1 + 0.15 * Math.cos(3 * theta) + axisNoise * Math.cos(2 * theta))
+    return { x: 100 + radius * Math.cos(theta + angle), y: 100 + radius * Math.sin(theta + angle) }
+  })
+  const first = outline(0.02, 0)
+  const second = outline(-0.02, 0.9)
+  const combined = buildShapeTemplate([first, second])
+  const individual = buildShapeTemplate([first])
+  const meanSpread = combined.spread.reduce((sum, value) => sum + value, 0) / combined.spread.length
+  assert.ok(meanSpread < 0.7, `spread ${meanSpread}`)
+  const radii = combined.points.map((point) => Math.hypot(point.x, point.y))
+  assert.ok(Math.max(...radii) / Math.min(...radii) > 1.2)
+  assert.ok(shapeModule.exports.shapeProfileSimilarity(
+    shapeModule.exports.normalizedShapeProfile(individual.points),
+    shapeModule.exports.normalizedShapeProfile(combined.points),
+  ) > 0.97)
+})
+
 test('a complete rotated spore outline is fitted with full coverage', () => {
   const fit = fitShapeTemplate(template, ellipse(300, 200, 24, 12, 2.2), options)
   assert.ok(fit && isShapeFitAccepted(fit, template))

@@ -13,12 +13,13 @@ type WorkerRequest = {
   referenceBoxes?: OrientedBox[]
   tuning: MatchingSettings
   rejections?: ReviewedRejection[]
+  confidenceShapeProfiles?: number[][]
 }
 
 declare const self: DedicatedWorkerGlobalScope & { cv: OpenCv | Promise<OpenCv> }
 
 self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
-  const { image, reference, referenceBox, referenceBoxes, tuning, rejections } = event.data
+  const { image, reference, referenceBox, referenceBoxes, tuning, rejections, confidenceShapeProfiles } = event.data
   let cv: OpenCv
   try {
     cv = await self.cv
@@ -35,6 +36,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         tuning,
         referenceBoxes,
         rejections,
+        confidenceShapeProfiles,
       })
       self.postMessage({ result })
     } finally {

@@ -1,14 +1,15 @@
 import { boxCorners, longAxisFirst, normalizeBoxAngle, type GeometryPoint, type OrientedBox } from './boxGeometry'
 import { loadOpenCv } from './objectDetection'
-import { buildShapeTemplate, fitShapeTemplate, isShapeFitAccepted, searchShapeEdges, type ShapeFit } from './outlineShape'
+import { buildShapeTemplate, combineShapeProfiles, fitShapeTemplate, isShapeFitAccepted, normalizedShapeProfile, searchShapeEdges, shapeProfileSimilarity, type ShapeFit } from './outlineShape'
 import { analyzeReferencePatch, extractPatch, type CvMat, type ReferenceFeatures } from './referenceFeatures'
+import { compactHistogram } from './detectionConfidence'
 
 type OpenCv = typeof import('@techstark/opencv-js')
 type RotatedRect = ReturnType<OpenCv['minAreaRect']>
 
 export type RejectionSimilarity = { positiveDistance: number; negativeDistance: number }
 export type ReviewedRejection = { box: OrientedBox; features: ReferenceFeatures }
-export type SporeMatch = OrientedBox & { id: string; area: number; q: number; distance: number; relativeDistance?: number; source: 'direct' | 'watershed'; outline: GeometryPoint[]; recovery?: 'contrast' | 'rim' | 'relaxed' | 'shape'; rejectionSimilarity?: RejectionSimilarity }
+export type SporeMatch = OrientedBox & { id: string; area: number; q: number; distance: number; relativeDistance?: number; appearanceHistogram: number[]; shapeSimilarity?: number; source: 'direct' | 'watershed'; outline: GeometryPoint[]; recovery?: 'contrast' | 'rim' | 'relaxed' | 'shape'; rejectionSimilarity?: RejectionSimilarity }
 export type PipelineName = 'Gaussian adaptive' | 'Bilateral sensitive' | 'NL-means adaptive' | 'Edge outlines'
 export type PipelineDiagnostics = {
   name: PipelineName
@@ -50,6 +51,7 @@ export type CandidatePreprocessing = {
   tuning?: MatchingSettings
   referenceBoxes?: OrientedBox[]
   rejections?: readonly ReviewedRejection[]
+  confidenceShapeProfiles?: readonly number[][]
 }
 export const DEFAULT_CANDIDATE_PREPROCESSING: CandidatePreprocessing = { mask: 'adaptive', correctIllumination: true }
 
@@ -74,6 +76,10 @@ export function bhattacharyyaDistance(cv: OpenCv, first: number[], second: numbe
     firstMat.delete()
     secondMat.delete()
   }
+}
+
+export function appearanceSimilarityPercent(distance: number) {
+  return Math.round((1 - Math.max(0, Math.min(1, distance))) * 100)
 }
 
 export function normalizeContrastHistogram(histogram: number[]) {
@@ -551,6 +557,10 @@ export function matchSporePixels(cv: OpenCv, source: CvMat, reference: Reference
   const maxFillArea = referenceArea * OVERSIZE_AREA_RATIO
   const useEnsemble = preprocessing.mask === 'adaptive' && tuning?.multiPipeline === true
   const relativeReference = tuning?.relativeContrast ? normalizeContrastHistogram(reference.histogram) : undefined
+  const currentShapeProfile = normalizedShapeProfile(reference.outline)
+  const referenceShapeProfile = currentShapeProfile
+    ? combineShapeProfiles(currentShapeProfile, preprocessing.confidenceShapeProfiles ?? [])
+    : undefined
   const directLimits = tuning ? {
     ...DIRECT_LIMITS,
     minArea: 1 - tuning.sizeTolerance / 100,
@@ -652,8 +662,10 @@ export function matchSporePixels(cv: OpenCv, source: CvMat, reference: Reference
     let distance: number
     let relativeDistance: number | undefined
     let rejectionSimilarity: RejectionSimilarity | undefined
+    let appearanceHistogram: number[]
     try {
       const histogram = analyzeReferencePatch(cv, patch).histogram
+      appearanceHistogram = compactHistogram(histogram)
       rejectionSimilarity = rejectionProfileSimilarity(cv, { ...sourceBox, histogram }, reference, negativeExamples)
       distance = bhattacharyyaDistance(cv, histogram, reference.histogram)
       if (relativeReference && distance >= DIRECT_LIMITS.maxDistance) {
@@ -676,6 +688,8 @@ export function matchSporePixels(cv: OpenCv, source: CvMat, reference: Reference
       rejectOutline(contour)
       return false
     }
+    const outline = outlineOf(contour)
+    const candidateShapeProfile = referenceShapeProfile ? normalizedShapeProfile(outline) : undefined
     targetList.push({
       centerX: box.centerX / scale,
       centerY: box.centerY / scale,
@@ -685,11 +699,13 @@ export function matchSporePixels(cv: OpenCv, source: CvMat, reference: Reference
       area: cv.contourArea(contour) / (scale * scale),
       q,
       distance,
+      appearanceHistogram,
+      ...(referenceShapeProfile && candidateShapeProfile ? { shapeSimilarity: shapeProfileSimilarity(referenceShapeProfile, candidateShapeProfile) } : {}),
       ...(relativeDistance === undefined ? {} : { relativeDistance }),
       ...(rejectionSimilarity ? { rejectionSimilarity } : {}),
       source: kind,
       id: `match-${targetList.length + 1}`,
-      outline: outlineOf(contour),
+      outline,
       ...(recovery ? { recovery }
         : useEnsemble && (!strictHistogramPassed || !strictShapePassed) ? { recovery: 'relaxed' as const }
           : distance >= DIRECT_LIMITS.maxDistance ? { recovery: 'contrast' as const } : {}),

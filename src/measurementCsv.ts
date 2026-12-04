@@ -18,6 +18,8 @@ export type ImageMeasurementData = {
   imageHeight: number
   calibration: Calibration | null
   measurements: Measurement[]
+  /** Aligned spore profile, centred and in source-image pixel units. */
+  summaryOutline?: Point[]
 }
 
 export type MeasurementSetImage = ImageMeasurementData & { id: string; calibration: Calibration }
@@ -57,6 +59,19 @@ export function validateImageMeasurementData(value: unknown): asserts value is I
     !Array.isArray(metadata.measurements) || metadata.measurements.length > MAX_IMAGE_RECORD_MEASUREMENTS ||
     (metadata.calibration !== null && (!metadata.calibration || !positive(metadata.calibration.pixelsPerUnit) || !units.includes(metadata.calibration.unit)))) {
     throw new Error('Invalid image dimensions, calibration, or measurements')
+  }
+  if (metadata.summaryOutline !== undefined) {
+    const outline = metadata.summaryOutline
+    const limit = Math.hypot(metadata.imageWidth, metadata.imageHeight)
+    if (!Array.isArray(outline) || outline.length < 3 || outline.length > 512 ||
+      outline.some((point) => !point || !Number.isFinite(point.x) || !Number.isFinite(point.y) ||
+        Math.abs(point.x) > limit || Math.abs(point.y) > limit) ||
+      Math.max(...outline.map((point) => Math.abs(point.x))) < 0.001 ||
+      Math.max(...outline.map((point) => Math.abs(point.y))) < 0.001 ||
+      Math.max(...outline.map((point) => point.x)) === Math.min(...outline.map((point) => point.x)) ||
+      Math.max(...outline.map((point) => point.y)) === Math.min(...outline.map((point) => point.y))) {
+      throw new Error('Invalid summary outline')
+    }
   }
   const ids = new Set<number>()
   for (const measurement of metadata.measurements) {

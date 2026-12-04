@@ -5,71 +5,27 @@
       "trials": {
         "1796308657241": {
           "minimumRecovered": 9,
-          "maximumRejections": 5
-        },
-        "1796308722907": {
-          "minimumRecovered": 9,
           "maximumRejections": 4
         },
         "1796308722908": {
-          "minimumRecovered": 12,
-          "maximumRejections": 12
+          "minimumRecovered": 10,
+          "maximumRejections": 7
         },
         "1796308722909": {
           "minimumRecovered": 9,
-          "maximumRejections": 5
-        },
-        "1796308722910": {
-          "minimumRecovered": 10,
           "maximumRejections": 4
         },
         "1796308722911": {
           "minimumRecovered": 9,
-          "maximumRejections": 4
-        },
-        "1796308722912": {
-          "minimumRecovered": 9,
-          "maximumRejections": 6
-        },
-        "1796308762936": {
-          "minimumRecovered": 10,
-          "maximumRejections": 7
-        },
-        "1796308762937": {
-          "minimumRecovered": 10,
-          "maximumRejections": 5
-        },
-        "1796308762938": {
-          "minimumRecovered": 10,
-          "maximumRejections": 5
+          "maximumRejections": 3
         },
         "1796308762939": {
           "minimumRecovered": 1,
           "maximumRejections": 3
         },
-        "1796308848844": {
-          "minimumRecovered": 11,
-          "maximumRejections": 7
-        },
         "1796308848845": {
           "minimumRecovered": 11,
           "maximumRejections": 6
-        },
-        "1796308882290": {
-          "minimumRecovered": 11,
-          "maximumRejections": 8
-        },
-        "1796308907636": {
-          "minimumRecovered": 10,
-          "maximumRejections": 3
-        },
-        "1796308925488": {
-          "minimumRecovered": 1,
-          "maximumRejections": 7
-        },
-        "1796308947179": {
-          "minimumRecovered": 11,
-          "maximumRejections": 5
         }
       }
     },
@@ -112,52 +68,28 @@
     "set3/items/item_001": {
       "trials": {
         "1796365734156": {
-          "minimumRecovered": 13,
+          "minimumRecovered": 15,
           "maximumRejections": 9
         },
         "1796365847855": {
-          "minimumRecovered": 15,
-          "maximumRejections": 10
-        },
-        "1796365847856": {
-          "minimumRecovered": 1,
-          "maximumRejections": 0
-        },
-        "1796365847857": {
-          "minimumRecovered": 15,
-          "maximumRejections": 10
-        },
-        "1796365847858": {
-          "minimumRecovered": 15,
-          "maximumRejections": 10
-        },
-        "1796365847859": {
-          "minimumRecovered": 18,
+          "minimumRecovered": 13,
           "maximumRejections": 9
         },
-        "1796365847860": {
+        "1796365847856": {
+          "minimumRecovered": 18,
+          "maximumRejections": 8
+        },
+        "1796365847858": {
           "minimumRecovered": 14,
           "maximumRejections": 9
         },
-        "1796365847861": {
-          "minimumRecovered": 13,
-          "maximumRejections": 7
-        },
-        "1796365847862": {
-          "minimumRecovered": 10,
-          "maximumRejections": 8
-        },
-        "1796365847863": {
-          "minimumRecovered": 13,
+        "1796365847859": {
+          "minimumRecovered": 17,
           "maximumRejections": 9
         },
-        "1796365883439": {
-          "minimumRecovered": 15,
-          "maximumRejections": 10
-        },
-        "1796365883440": {
-          "minimumRecovered": 1,
-          "maximumRejections": 0
+        "1796365847862": {
+          "minimumRecovered": 12,
+          "maximumRejections": 7
         },
         "1796365924518": {
           "minimumRecovered": 1,
@@ -165,35 +97,7 @@
         },
         "1796365924519": {
           "minimumRecovered": 12,
-          "maximumRejections": 8
-        },
-        "1796365954520": {
-          "minimumRecovered": 13,
           "maximumRejections": 7
-        },
-        "1796365954521": {
-          "minimumRecovered": 14,
-          "maximumRejections": 8
-        },
-        "1796365954522": {
-          "minimumRecovered": 15,
-          "maximumRejections": 8
-        },
-        "1796365976232": {
-          "minimumRecovered": 10,
-          "maximumRejections": 5
-        },
-        "1796366028671": {
-          "minimumRecovered": 12,
-          "maximumRejections": 8
-        },
-        "1796366057380": {
-          "minimumRecovered": 13,
-          "maximumRejections": 6
-        },
-        "1796366072284": {
-          "minimumRecovered": 12,
-          "maximumRejections": 9
         }
       }
     },
@@ -201,35 +105,27 @@
       "trials": {
         "1796366233741": {
           "minimumRecovered": 6,
-          "maximumRejections": 11
+          "maximumRejections": 3
         },
         "1796366293799": {
-          "minimumRecovered": 3,
-          "maximumRejections": 8
-        },
-        "1796366293800": {
-          "minimumRecovered": 1,
-          "maximumRejections": 0
-        },
-        "1796366293801": {
-          "minimumRecovered": 4,
-          "maximumRejections": 32
+          "minimumRecovered": 6,
+          "maximumRejections": 3
         },
         "1796366293802": {
-          "minimumRecovered": 6,
-          "maximumRejections": 16
+          "minimumRecovered": 7,
+          "maximumRejections": 7
         },
         "1796366293803": {
           "minimumRecovered": 6,
-          "maximumRejections": 12
+          "maximumRejections": 2
         },
         "1796366293804": {
-          "minimumRecovered": 5,
+          "minimumRecovered": 6,
           "maximumRejections": 5
         },
         "1796366344331": {
-          "minimumRecovered": 5,
-          "maximumRejections": 15
+          "minimumRecovered": 8,
+          "maximumRejections": 7
         }
       }
     }

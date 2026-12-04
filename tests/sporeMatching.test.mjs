@@ -33,8 +33,13 @@ const dependencies = (name) => {
   if (name === './objectDetection') return { loadOpenCv: async () => detectionCv }
   if (name === './referenceFeatures') return referenceModule.exports
   if (name === './outlineShape') return shapeModule.exports
+  if (name === './detectionConfidence') return confidenceModule.exports
   return {}
 }
+const confidenceModule = { exports: {} }
+new Function('module', 'exports', ts.transpileModule(readFileSync(new URL('../src/detectionConfidence.ts', import.meta.url), 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+}).outputText)(confidenceModule, confidenceModule.exports)
 const shapeModule = { exports: {} }
 new Function('module', 'exports', ts.transpileModule(readFileSync(new URL('../src/outlineShape.ts', import.meta.url), 'utf8'), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
@@ -46,7 +51,61 @@ new Function('require', 'module', 'exports', ts.transpileModule(
   },
 ).outputText)(dependencies, referenceModule, referenceModule.exports)
 new Function('require', 'module', 'exports', outputText)(dependencies, module, module.exports)
-const { areaGroup, bhattacharyyaDistance, findMatchingSpores, matchSporePixels, isSporeMatch, overlapsReference, watershedSegments, DIRECT_LIMITS, WATERSHED_LIMITS, DEFAULT_CANDIDATE_PREPROCESSING } = module.exports
+const { areaGroup, appearanceSimilarityPercent, bhattacharyyaDistance, findMatchingSpores, matchSporePixels, isSporeMatch, overlapsReference, watershedSegments, DIRECT_LIMITS, WATERSHED_LIMITS, DEFAULT_CANDIDATE_PREPROCESSING } = module.exports
+
+test('appearance similarity converts histogram distance to a bounded percentage', () => {
+  assert.equal(appearanceSimilarityPercent(0), 100)
+  assert.equal(appearanceSimilarityPercent(0.237), 76)
+  assert.equal(appearanceSimilarityPercent(1), 0)
+  assert.equal(appearanceSimilarityPercent(-0.001), 100)
+  assert.equal(appearanceSimilarityPercent(1.001), 0)
+})
+
+test('review tiles show separate appearance scores without scoring the reference', () => {
+  const reviewModule = { exports: {} }
+  const reviewSource = readFileSync(new URL('../src/DetectionReviewDialog.tsx', import.meta.url), 'utf8')
+  const reviewJs = ts.transpileModule(reviewSource, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
+  }).outputText
+  const reviewRequire = (name) => {
+    if (name === './sporeMatching') return module.exports
+    if (name === './boxGeometry') return geometryModule.exports
+    return require(name)
+  }
+  new Function('require', 'module', 'exports', reviewJs)(reviewRequire, reviewModule, reviewModule.exports)
+  const React = require('react')
+  const { renderToStaticMarkup } = require('react-dom/server')
+  const box = { centerX: 10, centerY: 10, width: 10, height: 5, angle: 0 }
+  const detections = [
+    { ...box, id: 'reference-spore' },
+    { ...box, id: 'match-1', distance: 0.24, relativeDistance: 0.1, confidence: 83 },
+    { ...box, id: 'match-2', distance: 0 },
+    { ...box, id: 'match-3', confidence: 95 },
+    { ...box, id: 'match-4', confidence: 83, distance: 0.104 },
+    { ...box, id: 'match-5', confidence: 0 },
+    { ...box, id: 'match-6', confidence: 83, distance: 0.1 },
+  ]
+  const render = (items) => renderToStaticMarkup(React.createElement(reviewModule.exports.DetectionReviewDialog, {
+    image: {}, imageSize: { x: 100, y: 100 },
+    detections: items,
+    busy: false, editing: false,
+    translate: (key, values = {}) => key.replace(/\{(\w+)\}/g, (_, name) => String(values[name])),
+    formatDimensions: () => '10 × 5',
+    onRemove: async () => true, onEdit() {}, onCancel() {}, onAccept() {},
+  }))
+  const html = render(detections)
+  assert.match(html, /not a calibrated probability/)
+  assert.match(html, /Estimated confidence: 83%/)
+  assert.match(html, /Appearance match: 76%/)
+  assert.match(html, /Contrast-relative match: 90%/)
+  assert.match(html, /Appearance match: 100%/)
+  assert.equal((html.match(/Appearance match: \d+%/g) ?? []).length, 4)
+  assert.equal((html.match(/Contrast-relative match: \d+%/g) ?? []).length, 1)
+  const order = (content) => [...content.matchAll(/aria-label="Edit box for ([^"]+)"/g)].map((match) => match[1])
+  assert.deepEqual(order(html), ['Reference spore', 'Spore 3', 'Spore 4', 'Spore 6', 'Spore 1', 'Spore 5', 'Spore 2'])
+  const rescored = detections.map((detection) => detection.id === 'match-3' ? { ...detection, confidence: 10 } : detection)
+  assert.deepEqual(order(render(rescored)), ['Reference spore', 'Spore 4', 'Spore 6', 'Spore 1', 'Spore 3', 'Spore 5', 'Spore 2'])
+})
 
 test('full-image matching excludes the golden spore but keeps an identical nearby spore', async () => {
   const width = 240

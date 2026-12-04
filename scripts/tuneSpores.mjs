@@ -60,7 +60,7 @@ export function loadDataset(input) {
         const box = geometry.longAxisFirst(measurement.rect)
         if (![box.centerX, box.centerY, box.width, box.height, box.angle].every(Number.isFinite) || box.width <= 0 || box.height <= 0
           || box.centerX < 0 || box.centerX >= metadata.imageWidth || box.centerY < 0 || box.centerY >= metadata.imageHeight) throw new Error(`Invalid box ${measurement.id}: ${itemDirectory}`)
-        return { id: measurement.id, box }
+        return { id: measurement.id, name: measurement.name, box }
       })
       return { path: relative(input, itemDirectory), imageName: metadata.imageName, imagePath: join(itemDirectory, 'image.png'), width: metadata.imageWidth, height: metadata.imageHeight, boxes }
     }).filter(item => item !== null)
@@ -234,12 +234,44 @@ function reviewDetectionPass(cv, gray, source, positives, confirmed, rejections,
   }
 }
 
-export async function analyzeReviewRegression(sets, { maximumPasses = 40, progress = () => {} } = {}) {
+export function reviewRegressionReferences(sets, selection) {
+  if (selection?.version !== 1 || !selection.images || typeof selection.images !== 'object' || Array.isArray(selection.images)) {
+    throw new Error('Invalid detection regression reference selection')
+  }
+  const items = sets.flatMap(set => set.items)
+  const imagePaths = items.map(item => item.path)
+  const selectedPaths = Object.keys(selection.images)
+  if (new Set(imagePaths).size !== imagePaths.length
+    || selectedPaths.length !== imagePaths.length
+    || imagePaths.some(path => !Object.hasOwn(selection.images, path))) {
+    throw new Error('Detection regression reference selection must list every image exactly once')
+  }
+  return new Map(items.map(item => {
+    if (!item.boxes.length) throw new Error(`Regression image has no marked spores: ${item.path}`)
+    const chosen = selection.images[item.path]
+    if (!chosen || typeof chosen !== 'object' || Array.isArray(chosen) || !Object.keys(chosen).length) {
+      throw new Error(`Select at least one regression reference for ${item.path}`)
+    }
+    const ids = Object.values(chosen)
+    if (new Set(item.boxes.map(box => box.id)).size !== item.boxes.length || new Set(ids).size !== ids.length || Object.entries(chosen).some(([name, id]) =>
+      !Number.isSafeInteger(id) || item.boxes.filter(box => box.id === id && box.name === name).length !== 1)) {
+      throw new Error(`Invalid regression reference selection for ${item.path}: labels and IDs must match distinct marked boxes`)
+    }
+    return [item.path, ids]
+  }))
+}
+
+export async function analyzeReviewRegression(sets, { maximumPasses = 40, progress = () => {}, referenceIds } = {}) {
   const images = []
   for (const set of sets) {
     for (const item of set.items) {
       if (!item.boxes.length) throw new Error(`Regression image has no marked spores: ${item.path}`)
-      progress(`${set.name}: ${item.imageName} (${item.boxes.length} manual-reference trials)`)
+      const selectedIds = referenceIds?.get(item.path)
+      if (referenceIds && (!selectedIds?.length || selectedIds.some(id => !item.boxes.some(box => box.id === id)))) {
+        throw new Error(`Invalid regression references for ${item.path}`)
+      }
+      const references = selectedIds ? item.boxes.filter(box => selectedIds.includes(box.id)) : item.boxes
+      progress(`${set.name}: ${item.imageName} (${references.length} manual-reference trials)`)
       const loaded = await loadReviewImage(item)
       try {
         progress(`  Extracting features for ${item.boxes.length} marked spores...`)
@@ -255,8 +287,10 @@ export async function analyzeReviewRegression(sets, { maximumPasses = 40, progre
           ),
         }))
         const trials = []
-        for (const [index, initial] of positives.entries()) {
-          const label = `  Reference ${index + 1}/${positives.length} (id ${initial.id})`
+        for (const [index, reference] of references.entries()) {
+          const initial = positives.find(positive => positive.id === reference.id)
+          if (!initial) throw new Error(`Missing regression reference ${reference.id} in ${item.path}`)
+          const label = `  Reference ${index + 1}/${references.length} (id ${initial.id})`
           progress(`${label}: starting`)
           const confirmed = [initial]
           const rejections = []
@@ -337,7 +371,7 @@ export async function analyzeReviewRegression(sets, { maximumPasses = 40, progre
   return {
     version: 1,
     methodology: {
-      references: 'Each verified spore is used once as the first manually selected reference.',
+      references: referenceIds ? 'Selected verified spores are used as the first manually selected references; all marked spores remain targets.' : 'Each verified spore is used once as the first manually selected reference.',
       review: 'A proposal with rotated IoU >= 0.5 is accepted as the corresponding manually verified box; geometry always comes from the reviewed box, not the proposal.',
       learning: 'After each accepted proposal, the detector reruns with the same medians and up-to-12 reviewed samples used by the browser learned profile.',
       rejection: 'Unmatched visible proposals are learned as rejections and overlap the detector with IoU >= 0.35.',
@@ -368,30 +402,71 @@ export function reviewRegressionBaseline(report) {
   }
 }
 
-export function assertReviewRegression(report, baseline) {
-  if (baseline?.version !== 1 || !baseline.images || typeof baseline.images !== 'object') throw new Error('Invalid detection regression baseline')
+export function compareReviewRegression(report, baseline, referenceIds) {
+  if (baseline?.version !== 1 || !baseline.images || typeof baseline.images !== 'object' || Array.isArray(baseline.images)) throw new Error('Invalid detection regression baseline')
+  const failures = []
+  const improvements = []
   const expectedImages = Object.keys(baseline.images).sort()
   const actualImages = report.images.map(image => image.path).sort()
-  assertSameKeys(actualImages, expectedImages, 'regression images')
+  addKeyMismatch(failures, actualImages, expectedImages, 'regression images')
   for (const image of report.images) {
+    if (!Object.hasOwn(baseline.images, image.path)) continue
     const expected = baseline.images[image.path]
+    if (!expected?.trials || typeof expected.trials !== 'object' || Array.isArray(expected.trials)) throw new Error(`Invalid detection regression baseline: ${image.path}`)
     const actualTrials = image.trials.map(trial => String(trial.referenceId)).sort()
-    const expectedTrials = Object.keys(expected.trials ?? {}).sort()
-    assertSameKeys(actualTrials, expectedTrials, `references in ${image.path}`)
+    const selectedIds = referenceIds?.get(image.path)
+    if (referenceIds && !selectedIds?.length) throw new Error(`Missing regression reference selection for ${image.path}`)
+    const expectedTrials = Object.keys(expected.trials).filter(id => !selectedIds || selectedIds.some(selected => String(selected) === id)).sort()
+    addKeyMismatch(failures, actualTrials, expectedTrials, `references in ${image.path}`)
     for (const trial of image.trials) {
+      if (!Object.hasOwn(expected.trials, trial.referenceId)) continue
       const threshold = expected.trials[trial.referenceId]
+      if (!threshold || !Number.isInteger(threshold.minimumRecovered) || threshold.minimumRecovered < 0
+        || !Number.isInteger(threshold.maximumRejections) || threshold.maximumRejections < 0) {
+        throw new Error(`Invalid detection regression baseline: ${image.path}, reference ${trial.referenceId}`)
+      }
       if (trial.recovered < threshold.minimumRecovered) {
-        throw new Error(`${image.path}, reference ${trial.referenceId}: recovered ${trial.recovered}; baseline requires ${threshold.minimumRecovered}`)
+        failures.push(`${image.path}, reference ${trial.referenceId}: recovered ${trial.recovered}; baseline requires ${threshold.minimumRecovered}`)
+      } else if (trial.recovered > threshold.minimumRecovered) {
+        improvements.push(`${image.path}, reference ${trial.referenceId}: recovered ${trial.recovered}; baseline requires ${threshold.minimumRecovered} (+${trial.recovered - threshold.minimumRecovered})`)
       }
       if (trial.rejectionExamples > threshold.maximumRejections) {
-        throw new Error(`${image.path}, reference ${trial.referenceId}: reviewed ${trial.rejectionExamples} false proposals; baseline allows ${threshold.maximumRejections}`)
+        failures.push(`${image.path}, reference ${trial.referenceId}: reviewed ${trial.rejectionExamples} false proposals; baseline allows ${threshold.maximumRejections}`)
+      } else if (trial.rejectionExamples < threshold.maximumRejections) {
+        improvements.push(`${image.path}, reference ${trial.referenceId}: reviewed ${trial.rejectionExamples} false proposals; baseline allows ${threshold.maximumRejections} (${threshold.maximumRejections - trial.rejectionExamples} fewer)`)
       }
     }
   }
+  return { failures, improvements }
 }
 
-function assertSameKeys(actual, expected, label) {
-  if (JSON.stringify(actual) !== JSON.stringify(expected)) throw new Error(`Changed ${label}: expected ${expected.join(', ')}; got ${actual.join(', ')}`)
+export function reviewRegressionFailures(report, baseline) {
+  return compareReviewRegression(report, baseline).failures
+}
+
+export function assertReviewRegression(report, baseline) {
+  const failures = reviewRegressionFailures(report, baseline)
+  if (failures.length) throw new Error(failures.join('\n'))
+}
+
+function addKeyMismatch(failures, actual, expected, label) {
+  if (JSON.stringify(actual) !== JSON.stringify(expected)) failures.push(`Changed ${label}: expected ${expected.join(', ')}; got ${actual.join(', ')}`)
+}
+
+export function reviewRegressionStatistics(report) {
+  const percent = value => value === null ? 'N/A' : `${(value * 100).toFixed(1)}%`
+  const { summary } = report
+  const lines = [
+    `Detection regression statistics: ${summary.sets} sets, ${summary.images} images, ${summary.positives} marked spores, ${summary.trials} trials`,
+    `Minimum recall: ${percent(summary.minimumRecall)}; mean image recall: ${percent(summary.meanRecall)}; maximum false proposals: ${summary.maximumRejections ?? 'N/A'}`,
+  ]
+  for (const image of report.images) {
+    lines.push(`${image.path} (${image.imageName}): ${image.positives} marked spores; minimum recall ${percent(image.minimumRecall)}; mean recall ${percent(image.meanRecall)}; maximum false proposals ${image.maximumRejections}`)
+    for (const trial of image.trials) {
+      lines.push(`  Reference ${trial.referenceId}: ${trial.recovered}/${image.positives} recovered (${percent(trial.recall)}); ${trial.rejectionExamples} false proposals; ${trial.passes.length} passes`)
+    }
+  }
+  return lines.join('\n')
 }
 
 function pairSummary(pairs) {
@@ -844,19 +919,29 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   }
   if (values['review-regression']) {
     const sets = loadDataset(input)
-    const report = await analyzeReviewRegression(sets, { progress: message => console.error(message) })
+    const referenceIds = reviewRegressionReferences(sets, JSON.parse(readFileSync(join(input, 'references.json'), 'utf8')))
+    const report = await analyzeReviewRegression(sets, { referenceIds, progress: message => console.error(message) })
     const baselinePath = resolve(values['regression-baseline'])
     mkdirSync(output, { recursive: true })
     writeFileSync(join(output, 'review-regression.json'), `${JSON.stringify(report, null, 2)}\n`)
+    console.log(reviewRegressionStatistics(report))
+    console.log(`Report: ${join(output, 'review-regression.json')}`)
     if (values['update-regression-baseline']) {
       mkdirSync(dirname(baselinePath), { recursive: true })
       writeFileSync(baselinePath, `${JSON.stringify(reviewRegressionBaseline(report), null, 2)}\n`)
       console.log(`Updated ${baselinePath} (${report.summary.trials} manual-reference trials)`)
     } else {
-      assertReviewRegression(report, JSON.parse(readFileSync(baselinePath, 'utf8')))
-      console.log(`Detection regression passed: ${report.summary.trials} trials; minimum recall ${(report.summary.minimumRecall * 100).toFixed(1)}%; maximum false proposals ${report.summary.maximumRejections}`)
+      const { failures, improvements } = compareReviewRegression(report, JSON.parse(readFileSync(baselinePath, 'utf8')), referenceIds)
+      if (failures.length) {
+        console.error(`Detection regression failed: ${failures.length} baseline violation${failures.length === 1 ? '' : 's'}\n${failures.map(failure => `  - ${failure}`).join('\n')}`)
+        console.error(improvements.length
+          ? `Better than baseline: ${improvements.length} improved metric${improvements.length === 1 ? '' : 's'}\n${improvements.map(improvement => `  - ${improvement}`).join('\n')}`
+          : 'Better than baseline: no improved metrics')
+        process.exitCode = 1
+      } else {
+        console.log('Detection regression passed')
+      }
     }
-    console.log(`Report: ${join(output, 'review-regression.json')}`)
   } else if (values['compare-preprocessing']) {
     if (values['features-only']) throw new Error('--compare-preprocessing requires the full baseline')
     const sets = loadDataset(input)
