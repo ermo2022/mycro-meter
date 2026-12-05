@@ -15,7 +15,7 @@ import { buildAcceptedOutline, cacheOutline, measurementOutlineKey, outlineCache
 import { boxIntersectionOverUnion, DEFAULT_MATCHING_SETTINGS, overlapsReviewedRejection, type MatchingSettings, type ReviewedRejection, type SporeMatchResult } from './sporeMatching'
 import matchingWorkerUrl from './sporeMatching.worker.ts?worker&url'
 import openCvUrl from '../vendor/opencv.js?url'
-import { boxBounds, boxContainsPoint, boxCorners, boxHandles, constrainBoxToImage, longAxisFirst, normalizeOrientedBox, resizeOrientedBox, rotateOrientedBox, type BoxHandle, type OrientedBox } from './boxGeometry'
+import { boxContainsPoint, boxCorners, boxHandles, constrainBoxToImage, longAxisFirst, normalizeOrientedBox, resizeOrientedBox, rotateOrientedBox, type BoxHandle, type OrientedBox } from './boxGeometry'
 import { detectionsToMeasurements, imageRecordCsv, MAX_IMAGE_RECORD_CSV_BYTES, MAX_IMAGE_RECORD_IMAGE_PIXELS, MAX_IMAGE_RECORD_MEASUREMENTS, measurementSetBoxes, measurementSetCsv, parseImageRecordCsv, rawMeasurementsCsv, units, type Calibration, type ImageMeasurementData, type Measurement, type MeasurementSetImage, type Point, type Unit } from './measurementCsv'
 
 type BoxRectangle = OrientedBox
@@ -28,7 +28,8 @@ type SporeReferenceState = {
   sampleRects?: BoxRectangle[]
   knownRects?: BoxRectangle[]
 }
-type EditorTransform = { cropX: number; cropY: number; cropWidth: number; cropHeight: number; scale: number; offsetX: number; offsetY: number }
+type EditorTransform = { anchorX: number; anchorY: number; rotation: number; cropX: number; cropY: number; scale: number; offsetX: number; offsetY: number }
+type EditorViewState = Pick<EditorTransform, 'scale' | 'offsetX' | 'offsetY'>
 type EditorDrag = { handle: BoxHandle; rect: BoxRectangle; start: Point; offset: Point }
 type CalibrationDraft = { start: Point; end: Point }
 type Tool = 'measure' | 'calibrate' | 'select' | 'pan'
@@ -2822,6 +2823,32 @@ function boxEditorHandleMetrics(canvasWidth: number, displayWidth: number, touch
   return { resizeSize: 16 * scale, rotateRadius: 10 * scale, hitRadius: 22 * scale, rotationOffset: 32 * scale, viewportInset: 44 * scale, strokeWidth: 1.5 * scale }
 }
 
+function sourceToEditorView(point: Point, transform: EditorTransform) {
+  const dx = point.x - transform.anchorX
+  const dy = point.y - transform.anchorY
+  const cosine = Math.cos(transform.rotation)
+  const sine = Math.sin(transform.rotation)
+  return {
+    x: transform.offsetX + (cosine * dx - sine * dy - transform.cropX) * transform.scale,
+    y: transform.offsetY + (sine * dx + cosine * dy - transform.cropY) * transform.scale,
+  }
+}
+
+function editorViewToSource(point: Point, transform: EditorTransform, view: EditorViewState = transform) {
+  const viewX = (point.x - view.offsetX) / view.scale + transform.cropX
+  const viewY = (point.y - view.offsetY) / view.scale + transform.cropY
+  const cosine = Math.cos(transform.rotation)
+  const sine = Math.sin(transform.rotation)
+  return {
+    x: transform.anchorX + cosine * viewX + sine * viewY,
+    y: transform.anchorY - sine * viewX + cosine * viewY,
+  }
+}
+
+function editorViewRotation(box: OrientedBox) {
+  return -longAxisFirst(box).angle * Math.PI / 180
+}
+
 function BoxEditorDialog({ image, imageSize, editor, reference = false, unit, pixelsPerUnit, onChange, translate: t, onAccept, onDelete, onClose }: BoxEditorDialogProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const closeButtonRef = useRef<HTMLButtonElement>(null)
@@ -2870,42 +2897,62 @@ function BoxEditorDialog({ image, imageSize, editor, reference = false, unit, pi
 
     let transform = transformRef.current
     if (!transform) {
-      const bounds = boxBounds(initialRectRef.current)
-      const paddingX = Math.max(36, bounds.width * 0.65)
-      const paddingY = Math.max(36, bounds.height * 0.65)
-      const cropWidth = Math.min(imageSize.x, Math.max(1, bounds.width + paddingX * 2))
-      const cropHeight = Math.min(imageSize.y, Math.max(1, bounds.height + paddingY * 2))
-      const cropX = clamp(bounds.x + bounds.width / 2 - cropWidth / 2, 0, imageSize.x - cropWidth)
-      const cropY = clamp(bounds.y + bounds.height / 2 - cropHeight / 2, 0, imageSize.y - cropHeight)
+      const orientedBox = longAxisFirst(initialRectRef.current)
+      const paddingX = Math.max(36, orientedBox.width * 0.65)
+      const paddingY = Math.max(36, orientedBox.height * 0.65)
+      const maximumExtent = Math.hypot(imageSize.x, imageSize.y)
+      const cropWidth = Math.min(maximumExtent, Math.max(1, orientedBox.width + paddingX * 2))
+      const cropHeight = Math.min(maximumExtent, Math.max(1, orientedBox.height + paddingY * 2))
       const inset = Math.min(handles.viewportInset, (canvasHeight - 1) / 2)
       const scale = Math.min((canvasWidth - inset * 2) / cropWidth, (canvasHeight - inset * 2) / cropHeight)
       const offsetX = (canvasWidth - cropWidth * scale) / 2
       const offsetY = (canvasHeight - cropHeight * scale) / 2
-      transform = { cropX, cropY, cropWidth, cropHeight, scale, offsetX, offsetY }
+      transform = {
+        anchorX: initialRectRef.current.centerX,
+        anchorY: initialRectRef.current.centerY,
+        rotation: editorViewRotation(initialRectRef.current),
+        cropX: -cropWidth / 2,
+        cropY: -cropHeight / 2,
+        scale,
+        offsetX,
+        offsetY,
+      }
       transformRef.current = transform
       initialScaleRef.current = scale
     }
-    const { cropX, cropY, scale, offsetX, offsetY } = transform
-    const visibleLeft = clamp(cropX - offsetX / scale, 0, imageSize.x)
-    const visibleRight = clamp(cropX + (canvasWidth - offsetX) / scale, 0, imageSize.x)
-    const visibleTop = clamp(cropY - offsetY / scale, 0, imageSize.y)
-    const visibleBottom = clamp(cropY + (canvasHeight - offsetY) / scale, 0, imageSize.y)
+    const visibleCorners = [
+      editorViewToSource({ x: 0, y: 0 }, transform),
+      editorViewToSource({ x: canvasWidth, y: 0 }, transform),
+      editorViewToSource({ x: canvasWidth, y: canvasHeight }, transform),
+      editorViewToSource({ x: 0, y: canvasHeight }, transform),
+    ]
+    const visibleLeft = clamp(Math.min(...visibleCorners.map((point) => point.x)), 0, imageSize.x)
+    const visibleRight = clamp(Math.max(...visibleCorners.map((point) => point.x)), 0, imageSize.x)
+    const visibleTop = clamp(Math.min(...visibleCorners.map((point) => point.y)), 0, imageSize.y)
+    const visibleBottom = clamp(Math.max(...visibleCorners.map((point) => point.y)), 0, imageSize.y)
     if (visibleRight > visibleLeft && visibleBottom > visibleTop) {
+      const cosine = Math.cos(transform.rotation)
+      const sine = Math.sin(transform.rotation)
+      context.save()
+      context.setTransform(
+        transform.scale * cosine,
+        transform.scale * sine,
+        -transform.scale * sine,
+        transform.scale * cosine,
+        transform.offsetX - transform.scale * (cosine * transform.anchorX - sine * transform.anchorY + transform.cropX),
+        transform.offsetY - transform.scale * (sine * transform.anchorX + cosine * transform.anchorY + transform.cropY),
+      )
       context.drawImage(
         image,
         visibleLeft, visibleTop, visibleRight - visibleLeft, visibleBottom - visibleTop,
-        offsetX + (visibleLeft - cropX) * scale, offsetY + (visibleTop - cropY) * scale,
-        (visibleRight - visibleLeft) * scale, (visibleBottom - visibleTop) * scale,
+        visibleLeft, visibleTop, visibleRight - visibleLeft, visibleBottom - visibleTop,
       )
+      context.restore()
     }
 
-    const toCanvas = (point: Point) => ({
-      x: offsetX + (point.x - cropX) * scale,
-      y: offsetY + (point.y - cropY) * scale,
-    })
-    const corners = boxCorners(editor.rect).map(toCanvas)
-    const north = toCanvas(boxHandles(editor.rect, 0).find((handle) => handle.handle === 'n')!)
-    const rotationHandle = toCanvas(boxHandles(editor.rect, handles.rotationOffset / scale).find((handle) => handle.handle === 'rotate')!)
+    const corners = boxCorners(editor.rect).map((point) => sourceToEditorView(point, transform))
+    const north = sourceToEditorView(boxHandles(editor.rect, 0).find((handle) => handle.handle === 'n')!, transform)
+    const rotationHandle = sourceToEditorView(boxHandles(editor.rect, handles.rotationOffset / transform.scale).find((handle) => handle.handle === 'rotate')!, transform)
     context.strokeStyle = '#ef6248'
     context.lineWidth = 2
     context.beginPath()
@@ -2917,8 +2964,8 @@ function BoxEditorDialog({ image, imageSize, editor, reference = false, unit, pi
     context.moveTo(north.x, north.y)
     context.lineTo(rotationHandle.x, rotationHandle.y)
     context.stroke()
-    boxHandles(editor.rect, handles.rotationOffset / scale).forEach(({ handle, ...sourceHandle }) => {
-      const { x, y } = toCanvas(sourceHandle)
+    boxHandles(editor.rect, handles.rotationOffset / transform.scale).forEach(({ handle, ...sourceHandle }) => {
+      const { x, y } = sourceToEditorView(sourceHandle, transform)
       if (handle === 'rotate') {
         context.beginPath()
         context.fillStyle = '#d7f06a'
@@ -2949,11 +2996,14 @@ function BoxEditorDialog({ image, imageSize, editor, reference = false, unit, pi
   const setView = (base: { scale: number; offsetX: number; offsetY: number }, nextScale: number, from: Point, to: Point) => {
     const transform = transformRef.current
     if (!transform) return
-    const sourceX = (from.x - base.offsetX) / base.scale + transform.cropX
-    const sourceY = (from.y - base.offsetY) / base.scale + transform.cropY
+    const sourcePoint = editorViewToSource(from, transform, base)
+    const viewX = Math.cos(transform.rotation) * (sourcePoint.x - transform.anchorX)
+      - Math.sin(transform.rotation) * (sourcePoint.y - transform.anchorY)
+    const viewY = Math.sin(transform.rotation) * (sourcePoint.x - transform.anchorX)
+      + Math.cos(transform.rotation) * (sourcePoint.y - transform.anchorY)
     transform.scale = nextScale
-    transform.offsetX = to.x - (sourceX - transform.cropX) * nextScale
-    transform.offsetY = to.y - (sourceY - transform.cropY) * nextScale
+    transform.offsetX = to.x - (viewX - transform.cropX) * nextScale
+    transform.offsetY = to.y - (viewY - transform.cropY) * nextScale
     setViewVersion((version) => version + 1)
   }
 
@@ -2984,9 +3034,10 @@ function BoxEditorDialog({ image, imageSize, editor, reference = false, unit, pi
     const transform = transformRef.current
     if (!transform) return null
     const point = canvasPoint(event)
+    const source = editorViewToSource(point, transform)
     return {
-      x: clamp((point.x - transform.offsetX) / transform.scale + transform.cropX, 0, imageSize.x),
-      y: clamp((point.y - transform.offsetY) / transform.scale + transform.cropY, 0, imageSize.y),
+      x: clamp(source.x, 0, imageSize.x),
+      y: clamp(source.y, 0, imageSize.y),
     }
   }
 
@@ -3005,11 +3056,8 @@ function BoxEditorDialog({ image, imageSize, editor, reference = false, unit, pi
       }
     }
     const metrics = boxEditorHandleMetrics(canvasWidth, event.currentTarget.getBoundingClientRect().width, window.matchMedia('(max-width: 860px), (pointer: coarse)').matches)
-    const handles = boxHandles(editor.rect, metrics.rotationOffset / transform.scale).map(({ handle, x, y }) => ({
-      handle,
-      x: transform.offsetX + (x - transform.cropX) * transform.scale,
-      y: transform.offsetY + (y - transform.cropY) * transform.scale,
-    }))
+    const handles = boxHandles(editor.rect, metrics.rotationOffset / transform.scale)
+      .map(({ handle, ...point }) => ({ handle, ...sourceToEditorView(point, transform) }))
     const nearest = handles
       .map((handle) => ({ ...handle, distance: Math.hypot(handle.x - point.x, handle.y - point.y) }))
       .sort((a, b) => a.distance - b.distance)[0]
@@ -3020,9 +3068,10 @@ function BoxEditorDialog({ image, imageSize, editor, reference = false, unit, pi
     }
     const start = sourcePoint(event)
     if (!start) return
+    const nearestSource = editorViewToSource(nearest, transform)
     const offset = nearest.handle === 'rotate'
       ? { x: 0, y: 0 }
-      : { x: (nearest.x - point.x) / transform.scale, y: (nearest.y - point.y) / transform.scale }
+      : { x: nearestSource.x - start.x, y: nearestSource.y - start.y }
     dragRef.current = { handle: nearest.handle, rect: editor.rect, start, offset }
     event.currentTarget.setPointerCapture(event.pointerId)
   }
