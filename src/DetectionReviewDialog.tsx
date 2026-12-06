@@ -31,6 +31,39 @@ type DetectionReviewDialogProps = {
   onAccept: () => void
 }
 
+type ReviewOrderEntry = { id: string; index: number }
+
+function compareReviewCandidates(
+  first: { detection: DetectionReviewItem; index: number },
+  second: { detection: DetectionReviewItem; index: number },
+) {
+  const firstIsReference = first.detection.id === 'reference-spore'
+  const secondIsReference = second.detection.id === 'reference-spore'
+  if (firstIsReference !== secondIsReference) return firstIsReference ? -1 : 1
+  const firstAppearance = first.detection.distance === undefined ? -1 : appearanceSimilarityPercent(first.detection.distance)
+  const secondAppearance = second.detection.distance === undefined ? -1 : appearanceSimilarityPercent(second.detection.distance)
+  return (second.detection.confidence ?? -1) - (first.detection.confidence ?? -1)
+    || secondAppearance - firstAppearance
+    || first.index - second.index
+}
+
+function initialReviewOrder(detections: DetectionReviewItem[]): ReviewOrderEntry[] {
+  return detections
+    .map((detection, index) => ({ detection, index }))
+    .sort(compareReviewCandidates)
+    .map(({ detection, index }) => ({ id: detection.id, index }))
+}
+
+function detectionsInReviewOrder(detections: DetectionReviewItem[], order: ReviewOrderEntry[]) {
+  const positions = new Map(order.map(({ id, index }, rank) => [id, { index, rank }]))
+  return detections
+    .map((detection, index) => {
+      const position = positions.get(detection.id)
+      return { detection, index: position?.index ?? index, rank: position?.rank ?? order.length + index }
+    })
+    .sort((first, second) => first.rank - second.rank)
+}
+
 export function DetectionReviewDialog({
   image,
   imageSize,
@@ -52,18 +85,9 @@ export function DetectionReviewDialog({
   const busyRef = useRef(busy)
   const editFocusRef = useRef<HTMLElement | null>(null)
   const candidateEditRefs = useRef(new Map<string, HTMLButtonElement>())
-  const sortedDetections = useMemo(() => detections
-    .map((detection, index) => ({ detection, index }))
-    .sort((first, second) => {
-      const firstIsReference = first.detection.id === 'reference-spore'
-      const secondIsReference = second.detection.id === 'reference-spore'
-      if (firstIsReference !== secondIsReference) return firstIsReference ? -1 : 1
-      const firstAppearance = first.detection.distance === undefined ? -1 : appearanceSimilarityPercent(first.detection.distance)
-      const secondAppearance = second.detection.distance === undefined ? -1 : appearanceSimilarityPercent(second.detection.distance)
-      return (second.detection.confidence ?? -1) - (first.detection.confidence ?? -1)
-        || secondAppearance - firstAppearance
-        || first.index - second.index
-    }), [detections])
+  const [reviewOrder] = useState(() => initialReviewOrder(detections))
+  const sortedDetections = useMemo(() => detectionsInReviewOrder(detections, reviewOrder), [detections, reviewOrder])
+  const hasReferenceSpore = reviewOrder.some(({ id }) => id === 'reference-spore')
   const [selectedId, setSelectedId] = useState(sortedDetections[0]?.detection.id ?? '')
 
   onCancelRef.current = onCancel
@@ -127,7 +151,7 @@ export function DetectionReviewDialog({
 
   const labelFor = (detection: DetectionReviewItem, index: number) => {
     if (detection.id === 'reference-spore') return t('Reference spore')
-    const referenceOffset = detections.some((item) => item.id === 'reference-spore') ? 1 : 0
+    const referenceOffset = hasReferenceSpore ? 1 : 0
     return t('Spore {number}', { number: index + 1 - referenceOffset })
   }
 
@@ -198,7 +222,7 @@ export function DetectionReviewDialog({
                         <span className="detection-review-number">
                           {detection.id === 'reference-spore'
                             ? 'R'
-                            : index + 1 - (detections.some((item) => item.id === 'reference-spore') ? 1 : 0)}
+                            : index + 1 - (hasReferenceSpore ? 1 : 0)}
                         </span>
                       </span>
                     </button>
