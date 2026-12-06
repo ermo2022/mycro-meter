@@ -61,9 +61,22 @@ test('appearance similarity converts histogram distance to a bounded percentage'
   assert.equal(appearanceSimilarityPercent(1.001), 0)
 })
 
-test('review tiles show separate appearance scores without scoring the reference', () => {
+test('review tiles show appearance scores and keep their initial confidence order', () => {
   const reviewModule = { exports: {} }
   const reviewSource = readFileSync(new URL('../src/DetectionReviewDialog.tsx', import.meta.url), 'utf8')
+  const reviewAst = ts.createSourceFile('DetectionReviewDialog.tsx', reviewSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
+  const helperNames = ['compareReviewCandidates', 'initialReviewOrder', 'detectionsInReviewOrder']
+  const helpers = helperNames.map(name => {
+    const declaration = reviewAst.statements.find(statement => ts.isFunctionDeclaration(statement) && statement.name?.text === name)
+    assert.ok(declaration, `Expected ${name} helper`)
+    return declaration.getText(reviewAst)
+  })
+  const { outputText: helperOutput } = ts.transpileModule(helpers.join('\n'), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 },
+  })
+  const orderHelpers = new Function('appearanceSimilarityPercent', `${helperOutput}; return { initialReviewOrder, detectionsInReviewOrder }`)(
+    appearanceSimilarityPercent,
+  )
   const reviewJs = ts.transpileModule(reviewSource, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
   }).outputText
@@ -104,7 +117,12 @@ test('review tiles show separate appearance scores without scoring the reference
   const order = (content) => [...content.matchAll(/aria-label="Edit box for ([^"]+)"/g)].map((match) => match[1])
   assert.deepEqual(order(html), ['Reference spore', 'Spore 3', 'Spore 4', 'Spore 6', 'Spore 1', 'Spore 5', 'Spore 2'])
   const rescored = detections.map((detection) => detection.id === 'match-3' ? { ...detection, confidence: 10 } : detection)
-  assert.deepEqual(order(render(rescored)), ['Reference spore', 'Spore 4', 'Spore 6', 'Spore 1', 'Spore 3', 'Spore 5', 'Spore 2'])
+  const reviewOrder = orderHelpers.initialReviewOrder(detections)
+  const stableOrder = (items) => orderHelpers.detectionsInReviewOrder(items, reviewOrder)
+  assert.deepEqual(stableOrder(rescored).map(({ detection }) => detection.id), reviewOrder.map(({ id }) => id))
+  const afterReject = stableOrder(rescored.filter((detection) => detection.id !== 'match-3'))
+  assert.deepEqual(afterReject.map(({ detection }) => detection.id), ['reference-spore', 'match-4', 'match-6', 'match-1', 'match-5', 'match-2'])
+  assert.deepEqual(afterReject.map(({ index }) => index), [0, 4, 6, 1, 5, 2])
 })
 
 test('full-image matching excludes the golden spore but keeps an identical nearby spore', async () => {
