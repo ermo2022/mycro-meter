@@ -6,7 +6,7 @@ import { createImageRecord, deleteCalibrationPreset, deleteProject, deleteProjec
 import { ImageProcessingPanel, ProjectLibrary, SetAttachments, SummarySettingsDialog } from './WorkspaceDialogs'
 import { formatDeciles, formatMycologicalSummary, formatSummary, summarize, type SummaryMethod, type SummarySettings } from './mycologicalSummary'
 import { DetectionReviewDialog, type DetectionReviewItem } from './DetectionReviewDialog'
-import { confidenceRejections, detectionConfidence, setDimensionProfile } from './detectionConfidence'
+import { confidenceRejections, detectionConfidence, limitReviewCandidates, MAX_REVIEW_MATCHES, setDimensionProfile } from './detectionConfidence'
 import { currentMobileDetectionStage, nextMobileDetectionStage, type MobileDetectionProgress } from './mobileDetection'
 import { createDetectionPreview, detectCircularImage, detectClickedObject, loadOpenCv, type DetectionPreview, type DetectionRegion, type NoiseFilter } from './objectDetection'
 import { extractReferenceFeatures, learnedReferenceBoxes, LEARNED_REFERENCE_MINIMUM, learnReferenceFeatures, type ReferenceFeatures } from './referenceFeatures'
@@ -436,14 +436,19 @@ function App() {
     measurementSetBoxes(measurementSet.filter((entry) => entry.id !== imageId), setUnit),
   ), [measurementSet, imageId, setUnit])
   const scoredReview = useMemo(() => {
+    if (!detectionReview) return detectionReview
     const reference = sporeReference?.features
-    if (!detectionReview || !reference || !calibration) return detectionReview
-    const pixelsPerUnit = calibration.pixelsPerUnit * micrometresPerUnit[setUnit] / micrometresPerUnit[calibration.unit]
-    const negatives = confidenceRejections(reviewRejections)
-    return detectionReview.map((detection) => detection.confidenceCandidate
-      ? { ...detection, confidence: detectionConfidence(detection.confidenceCandidate, reference, negatives, confidenceSetProfile, pixelsPerUnit) }
-      : detection)
+    let scored = detectionReview
+    if (reference && calibration) {
+      const pixelsPerUnit = calibration.pixelsPerUnit * micrometresPerUnit[setUnit] / micrometresPerUnit[calibration.unit]
+      const negatives = confidenceRejections(reviewRejections)
+      scored = detectionReview.map((detection) => detection.confidenceCandidate
+        ? { ...detection, confidence: detectionConfidence(detection.confidenceCandidate, reference, negatives, confidenceSetProfile, pixelsPerUnit) }
+        : detection)
+    }
+    return limitReviewCandidates(scored)
   }, [detectionReview, sporeReference?.features, calibration, setUnit, reviewRejections, confidenceSetProfile])
+  const hasMoreReviewCandidates = (detectionReview?.filter((detection) => detection.id !== 'reference-spore').length ?? 0) > MAX_REVIEW_MATCHES
   useEffect(() => {
     const image = imageRef.current
     if (!image || !imageUrl || !imageId) {
@@ -1562,7 +1567,8 @@ function App() {
   }
 
   const acceptReviewedDetections = async () => {
-    if (!calibration || matchingBusy || recordingDetections || rejectingDetection || !detectionReview?.length) return
+    const reviewCandidates = scoredReview ?? detectionReview
+    if (!calibration || matchingBusy || recordingDetections || rejectingDetection || !reviewCandidates?.length) return
     const image = imageRef.current
     const token = referenceTokenRef.current
     if (!image) return
@@ -1574,7 +1580,7 @@ function App() {
       const currentMeasurements = measurementsRef.current
       const boxes = currentMeasurements.flatMap((measurement) => measurement.kind === 'box' ? [measurement.rect] : [])
       const additions: DetectionReviewItem[] = []
-      for (const detection of detectionReview) {
+      for (const detection of reviewCandidates) {
         if ([...boxes, ...additions].some((box) => boxIntersectionOverUnion(cv, detection, box) >= 0.5)) continue
         additions.push(detection)
       }
@@ -2471,6 +2477,7 @@ function App() {
           image={imageRef.current}
           imageSize={imageSize}
           detections={scoredReview ?? detectionReview}
+          hasMoreCandidates={hasMoreReviewCandidates}
           busy={recordingDetections || rejectingDetection}
           editing={editingReviewId !== null}
           error={detectionReviewError ? translateStatus(detectionReviewError, locale) : undefined}

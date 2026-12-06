@@ -20,6 +20,7 @@
     "Confidence is an image-specific estimate, not a calibrated probability. Scores describe the original detection and update when candidates are rejected.": "De betrouwbaarheid is een schatting voor deze afbeelding, geen gekalibreerde kans. De scores beschrijven de oorspronkelijke detectie en worden bijgewerkt bij het afwijzen van kandidaten.",
     "Estimated confidence: {percent}%": "Geschatte betrouwbaarheid: {percent}%",
     "Candidates are ordered by confidence, then appearance match, highest first.": "Kandidaten staan op volgorde van betrouwbaarheid en daarna overeenkomst in uiterlijk, van hoog naar laag.",
+    "Showing the 50 highest-confidence candidates.": "De 50 kandidaten met de hoogste betrouwbaarheid worden getoond.",
     "Appearance match: {percent}%": "Overeenkomst in uiterlijk: {percent}%",
     "Contrast-relative match: {percent}%": "Contrastrelatieve overeenkomst: {percent}%",
     "Click a spore image to resize or rotate its box. Rejected detections stay excluded for this image until cleared.": "Klik op een sporenafbeelding om het kader te vergroten of te draaien. Afgewezen detecties blijven voor deze afbeelding uitgesloten totdat u de afwijzingen wist.",

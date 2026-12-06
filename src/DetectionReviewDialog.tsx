@@ -20,6 +20,7 @@ type DetectionReviewDialogProps = {
   image: HTMLImageElement
   imageSize: Point
   detections: DetectionReviewItem[]
+  hasMoreCandidates: boolean
   busy: boolean
   editing: boolean
   error?: string
@@ -68,6 +69,7 @@ export function DetectionReviewDialog({
   image,
   imageSize,
   detections,
+  hasMoreCandidates,
   busy,
   editing,
   error,
@@ -187,6 +189,7 @@ export function DetectionReviewDialog({
             <p>{t('Click a spore image to resize or rotate its box. Rejected detections stay excluded for this image until cleared.')}</p>
             <p>{t('Confidence is an image-specific estimate, not a calibrated probability. Scores describe the original detection and update when candidates are rejected.')}</p>
             <p>{t('Candidates are ordered by confidence, then appearance match, highest first.')}</p>
+            {hasMoreCandidates && <p>{t('Showing the 50 highest-confidence candidates.')}</p>}
           </div>
           <button ref={closeButtonRef} className="box-editor-close" type="button" aria-label={t('Cancel review')} disabled={busy} onClick={onCancel}>×</button>
         </header>

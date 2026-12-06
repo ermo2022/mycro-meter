@@ -20,6 +20,7 @@
     "Confidence is an image-specific estimate, not a calibrated probability. Scores describe the original detection and update when candidates are rejected.": "Confidence is an image-specific estimate, not a calibrated probability. Scores describe the original detection and update when candidates are rejected.",
     "Estimated confidence: {percent}%": "Estimated confidence: {percent}%",
     "Candidates are ordered by confidence, then appearance match, highest first.": "Candidates are ordered by confidence, then appearance match, highest first.",
+    "Showing the 50 highest-confidence candidates.": "Showing the 50 highest-confidence candidates.",
     "Appearance match: {percent}%": "Appearance match: {percent}%",
     "Contrast-relative match: {percent}%": "Contrast-relative match: {percent}%",
     "Click a spore image to resize or rotate its box. Rejected detections stay excluded for this image until cleared.": "Click a spore image to resize or rotate its box. Rejected detections stay excluded for this image until cleared.",

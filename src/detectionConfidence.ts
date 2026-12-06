@@ -2,6 +2,8 @@ import type { OrientedBox } from './boxGeometry'
 import type { ReferenceFeatures } from './referenceFeatures'
 import type { ReviewedRejection } from './sporeMatching'
 
+export const MAX_REVIEW_MATCHES = 50
+
 export type ConfidenceCandidate = OrientedBox & {
   distance: number
   relativeDistance?: number
@@ -11,6 +13,28 @@ export type ConfidenceCandidate = OrientedBox & {
 
 export type SetDimensions = { length: number; width: number }
 export type ConfidenceRejection = { width: number; height: number; histogram: number[] }
+
+export function limitReviewCandidates<T extends { id: string; confidence?: number; distance?: number }>(
+  detections: readonly T[],
+) {
+  const reference = detections.filter((detection) => detection.id === 'reference-spore')
+  const matches = detections
+    .map((detection, index) => ({ detection, index }))
+    .filter(({ detection }) => detection.id !== 'reference-spore')
+    .sort((first, second) =>
+      (second.detection.confidence ?? -1) - (first.detection.confidence ?? -1)
+      || (second.detection.distance === undefined
+        ? -1
+        : Math.round((1 - Math.max(0, Math.min(1, second.detection.distance))) * 100))
+        - (first.detection.distance === undefined
+          ? -1
+          : Math.round((1 - Math.max(0, Math.min(1, first.detection.distance))) * 100))
+      || first.index - second.index,
+    )
+    .slice(0, MAX_REVIEW_MATCHES)
+    .map(({ detection }) => detection)
+  return [...reference, ...matches]
+}
 
 export function compactHistogram(histogram: readonly number[]) {
   const compact = new Array<number>(32).fill(0)

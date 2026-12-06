@@ -12,7 +12,7 @@ function sourceModule(name) {
   return module.exports
 }
 
-const { compactHistogram, confidenceRejections, detectionConfidence, setDimensionProfile } = sourceModule('detectionConfidence')
+const { compactHistogram, confidenceRejections, detectionConfidence, limitReviewCandidates, MAX_REVIEW_MATCHES, setDimensionProfile } = sourceModule('detectionConfidence')
 const { combineShapeProfiles, normalizedShapeProfile, shapeProfileSimilarity } = sourceModule('outlineShape')
 const histogram = (bin) => Array.from({ length: 256 }, (_, index) => index === bin ? 1 : 0)
 const reference = { width: 40, height: 20, histogram: histogram(32) }
@@ -35,6 +35,27 @@ test('same-image rejected examples lower confidence most for similar candidates'
   const unrelated = confidenceRejections([{ features: { width: 80, height: 40, histogram: histogram(200) } }])
   assert.ok(detectionConfidence(candidate, reference, rejections) < detectionConfidence(candidate, reference, unrelated))
   assert.ok(detectionConfidence(candidate, reference, unrelated) <= detectionConfidence(candidate, reference, []))
+})
+
+test('review candidates are capped by confidence while preserving the reference spore', () => {
+  const detections = [
+    { id: 'reference-spore' },
+    ...Array.from({ length: MAX_REVIEW_MATCHES + 2 }, (_, index) => ({
+      id: `match-${index}`,
+      confidence: index,
+      distance: 0.5,
+    })),
+  ]
+  const selected = limitReviewCandidates(detections)
+  assert.equal(selected.length, MAX_REVIEW_MATCHES + 1)
+  assert.equal(selected[0].id, 'reference-spore')
+  assert.equal(selected[1].id, 'match-51')
+  assert.equal(selected.at(-1).id, 'match-2')
+  assert.deepEqual(
+    limitReviewCandidates([{ id: 'without-appearance', confidence: 90 }, { id: 'with-appearance', confidence: 90, distance: 0.2 }])
+      .map(({ id }) => id),
+    ['with-appearance', 'without-appearance'],
+  )
 })
 
 test('set dimensions use calibrated units and influence matching size and box shape', () => {
