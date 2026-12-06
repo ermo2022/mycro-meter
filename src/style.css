@@ -391,6 +391,10 @@ kbd { min-width: 15px; padding: 1px 3px; color: #59695b; border: 1px solid #b2c2
 .results-section { display: flex; flex: 1; flex-direction: column; min-height: 130px; max-height: min(50vh, 460px); overflow: hidden; }
 .measurement-list-scroll { flex: 1 1 auto; min-height: 0; max-height: min(36vh, 340px); margin-top: 12px; overflow-y: auto; border: 1px solid #d5dbd1; border-radius: 3px; background: #fff; scrollbar-gutter: stable; }
 .measurement-list-scroll:focus-visible { outline: 2px solid #22826c; outline-offset: 2px; }
+.measurement-list-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 8px; }
+.measurement-list-toolbar label { display: flex; align-items: center; gap: 7px; color: #56645c; font-size: 11px; }
+.measurement-list-toolbar select { min-height: 32px; padding: 3px 24px 3px 7px; color: #243831; border: 1px solid #cbd3c9; border-radius: 3px; background: #fff; font: inherit; }
+.measurement-sort-direction { flex: 0 0 34px; }
 .measurement-list { display: flex; flex-direction: column; gap: 0; margin: 0; padding: 0; list-style: none; }
 .measurement-row { min-height: 50px; display: flex; align-items: center; gap: 8px; padding: 5px 4px; border-bottom: 1px solid #eff0ea; animation: appear .2s ease both; }
 .measurement-open { min-width: 0; flex: 1; display: flex; align-items: center; gap: 10px; padding: 0; border: 0; background: transparent; cursor: pointer; text-align: left; }

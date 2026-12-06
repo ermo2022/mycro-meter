@@ -114,6 +114,36 @@ export function measurementSetBoxes(images: MeasurementSetImage[], unit: Unit) {
   })
 }
 
+export type MeasurementMeanSortKey = 'length' | 'width' | 'q'
+
+export function sortMeasurementsByMean(
+  measurements: readonly Measurement[],
+  key: MeasurementMeanSortKey,
+  closestFirst: boolean,
+) {
+  const boxes = measurements.flatMap((measurement, index) => {
+    if (measurement.kind !== 'box') return []
+    const box = longAxisFirst(measurement.rect)
+    return [{
+      measurement,
+      index,
+      value: key === 'length' ? box.width : key === 'width' ? box.height : box.width / box.height,
+    }]
+  })
+  if (!boxes.length) return [...measurements]
+
+  const mean = boxes.reduce((total, box) => total + box.value, 0) / boxes.length
+  const direction = closestFirst ? 1 : -1
+  const orderedBoxes = boxes
+    .sort((first, second) =>
+      (Math.abs(first.value - mean) - Math.abs(second.value - mean)) * direction
+      || first.index - second.index,
+    )
+    .map(({ measurement }) => measurement)
+  const distances = measurements.filter((measurement) => measurement.kind === 'distance')
+  return [...orderedBoxes, ...distances]
+}
+
 const rawHeader = ['Name', 'Type', 'Length', 'Width', 'Q', 'Unit', 'Length_px', 'Width_px', 'Angle_deg']
 const imageRecordHeader = [...rawHeader, 'Image', 'Image_width_px', 'Image_height_px', 'Pixels_per_unit', 'Center_x_px', 'Center_y_px', 'Start_x_px', 'Start_y_px', 'End_x_px', 'End_y_px']
 

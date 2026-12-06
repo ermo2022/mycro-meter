@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useMemo, useRef, useState, type ChangeEvent, type PointerEvent, type WheelEvent } from 'react'
 import * as UTIF from 'utif'
-import { Crop, Download, FolderOpen, Image as ImageIcon, Move, Plus, RotateCcw, Save, Settings2, Trash2, X } from 'lucide-react'
+import { ArrowDown, ArrowUp, Crop, Download, FolderOpen, Image as ImageIcon, Move, Plus, RotateCcw, Save, Settings2, Trash2, X } from 'lucide-react'
 import { adjustImageCrop, constrainCropToBounds, cropContainsBounds, measurementCropBounds, resampleMicroscopeImage, translateCroppedMeasurements, type CropHandle, type ImageCrop } from './imageResampler'
 import { createImageRecord, deleteCalibrationPreset, deleteProject, deleteProjects, exportProjectBundle, importProjectBundle, listCalibrationPresets, listProjects, MAX_PROJECT_BYTES, MAX_SET_ATTACHMENTS, projectBinaryBytes, saveCalibrationPreset, saveImageRecord, saveSet, validAttachmentName, type CalibrationPreset, type SetAttachment, type StoredImageRecord, type StoredMeasurementSet } from './projectStorage'
 import { ImageProcessingPanel, ProjectLibrary, SetAttachments, SummarySettingsDialog } from './WorkspaceDialogs'
@@ -16,7 +16,7 @@ import { boxIntersectionOverUnion, DEFAULT_MATCHING_SETTINGS, overlapsReviewedRe
 import matchingWorkerUrl from './sporeMatching.worker.ts?worker&url'
 import openCvUrl from '../vendor/opencv.js?url'
 import { boxContainsPoint, boxCorners, boxHandles, constrainBoxToImage, longAxisFirst, normalizeOrientedBox, resizeOrientedBox, rotateOrientedBox, type BoxHandle, type OrientedBox } from './boxGeometry'
-import { detectionsToMeasurements, imageRecordCsv, MAX_IMAGE_RECORD_CSV_BYTES, MAX_IMAGE_RECORD_IMAGE_PIXELS, MAX_IMAGE_RECORD_MEASUREMENTS, measurementSetBoxes, measurementSetCsv, parseImageRecordCsv, rawMeasurementsCsv, units, type Calibration, type ImageMeasurementData, type Measurement, type MeasurementSetImage, type Point, type Unit } from './measurementCsv'
+import { detectionsToMeasurements, imageRecordCsv, MAX_IMAGE_RECORD_CSV_BYTES, MAX_IMAGE_RECORD_IMAGE_PIXELS, MAX_IMAGE_RECORD_MEASUREMENTS, measurementSetBoxes, measurementSetCsv, parseImageRecordCsv, rawMeasurementsCsv, sortMeasurementsByMean, units, type Calibration, type ImageMeasurementData, type Measurement, type MeasurementMeanSortKey, type MeasurementSetImage, type Point, type Unit } from './measurementCsv'
 
 type BoxRectangle = OrientedBox
 type BoxEditorState = { objectId: string; measurementId: number | null; rect: BoxRectangle; nearby?: boolean }
@@ -348,6 +348,13 @@ function App() {
   }, [calibrationDraft, calibrationLocked, calibrationEntering])
   const [calibrationUnit, setCalibrationUnit] = useState<Unit>('µm')
   const [measurements, setMeasurements] = useState<Measurement[]>([])
+  const [measurementSortKey, setMeasurementSortKey] = useState<MeasurementMeanSortKey>('q')
+  const [measurementSortClosestFirst, setMeasurementSortClosestFirst] = useState(true)
+  const orderedMeasurements = useMemo(() => sortMeasurementsByMean(
+    [...measurements].reverse(),
+    measurementSortKey,
+    measurementSortClosestFirst,
+  ), [measurements, measurementSortKey, measurementSortClosestFirst])
   const measurementBounds = useMemo(() => measurementCropBounds(measurements), [measurements])
   const measurementsRef = useRef(measurements)
   measurementsRef.current = measurements
@@ -2336,9 +2343,32 @@ function App() {
           {(calibration || measurements.length > 0) && <section className="results-section" data-mobile-group="measurements">
             <div className="section-title"><span>{t('Measurements')}</span>{calibration && measurements.length > 0 && <button className="text-button" type="button" onClick={exportRawCsv} title={t('Length and width values only')}>{t('Export CSV')}</button>}</div>
             {measurements.length ? (
-              <div className="measurement-list-scroll" role="region" aria-label={t('Measurement list')} tabIndex={0}>
-                <ol className="measurement-list">
-                  {[...measurements].reverse().map((measurement) => {
+              <>
+                <div className="measurement-list-toolbar">
+                  <label>
+                    <span>{t('Sort by mean')}</span>
+                    <select aria-label={t('Sort by mean')} value={measurementSortKey} onChange={(event) => {
+                      const key = event.currentTarget.value
+                      if (key === 'length' || key === 'width' || key === 'q') setMeasurementSortKey(key)
+                    }}>
+                      <option value="length">{t('Length')}</option>
+                      <option value="width">{t('Width')}</option>
+                      <option value="q">Q</option>
+                    </select>
+                  </label>
+                  <button
+                    className="tool-button measurement-sort-direction"
+                    type="button"
+                    title={t(measurementSortClosestFirst ? 'Sort furthest from mean first' : 'Sort closest to mean first')}
+                    aria-label={t(measurementSortClosestFirst ? 'Sort furthest from mean first' : 'Sort closest to mean first')}
+                    onClick={() => setMeasurementSortClosestFirst((closestFirst) => !closestFirst)}
+                  >
+                    {measurementSortClosestFirst ? <ArrowDown size={16} aria-hidden="true" /> : <ArrowUp size={16} aria-hidden="true" />}
+                  </button>
+                </div>
+                <div className="measurement-list-scroll" role="region" aria-label={t('Measurement list')} tabIndex={0}>
+                  <ol className="measurement-list">
+                    {orderedMeasurements.map((measurement) => {
                     const box = measurement.kind === 'box' ? longAxisFirst(measurement.rect) : null
                     const q = box ? box.width / box.height : null
                     return (
@@ -2358,8 +2388,9 @@ function App() {
                       </li>
                     )
                   })}
-                </ol>
-              </div>
+                  </ol>
+                </div>
+              </>
             ) : (
               <div className="no-results"><span className="no-results-mark" aria-hidden="true">＋</span><span>{t('No measurements yet')}</span></div>
             )}
