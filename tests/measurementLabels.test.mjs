@@ -169,6 +169,10 @@ test('loading and unloading images clear the complete pending auto-detect sessio
       MAX_IMAGE_RECORD_IMAGE_PIXELS: 40_000_000,
       imageLoadEpochRef: { current: 0 }, referenceTokenRef, detectionEpochRef: { current: 0 },
       matchingWorkerRef: { current: null }, matchingWorkerRejectRef: { current: null },
+      autoCalibrationPreset: action === 'loadImage'
+        ? { id: 'camera', name: 'Camera', calibration: { pixelsPerUnit: 8, unit: 'µm' } }
+        : null,
+      applyDetectionAreaDefaults() {},
       imageRef: { current: {} }, measurementGestureRef: { current: {} },
       reviewRejectionsRef: { current: [...state.reviewRejections] },
       autoCircularCropAppliedRef: { current: true }, lastDetectionPointRef: { current: {} },
@@ -194,6 +198,12 @@ test('loading and unloading images clear the complete pending auto-detect sessio
     assert.deepEqual(state.measurements, [], action)
     assert.deepEqual(state.reviewRejections, [], `${action}: rejection profile cleared`)
     assert.deepEqual(dependencies.reviewRejectionsRef.current, [], `${action}: worker rejection memory cleared`)
+    if (action === 'loadImage') {
+      assert.deepEqual(state.calibration, dependencies.autoCalibrationPreset.calibration)
+      assert.equal(state.selectedCalibrationPresetId, dependencies.autoCalibrationPreset.id)
+      assert.equal(state.tool, 'measure')
+      assert.equal(state.status, 'Calibration applied · Camera')
+    }
   }
 })
 
@@ -241,6 +251,48 @@ test('calibration presets keep save visible and use selected or new preset IDs',
   assert.ok(!css.includes('grid-template-columns: minmax(180px, 2fr)'))
 })
 
+test('renaming the active default preset refreshes its persisted notice name', async () => {
+  let initializer
+  function visit(node) {
+    if (ts.isVariableDeclaration(node) && node.name.getText(source) === 'persistCalibrationPreset') initializer = node.initializer
+    ts.forEachChild(node, visit)
+  }
+  visit(source)
+  assert.ok(initializer)
+  const { outputText } = ts.transpileModule(`const persistCalibrationPreset = ${initializer.getText(source)}`, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 },
+  })
+
+  const original = { id: 'camera', name: 'Old name', calibration: { pixelsPerUnit: 8, unit: 'µm' }, updatedAt: 1 }
+  let presets = [original]
+  let autoPreset = { id: original.id, name: original.name, calibration: original.calibration }
+  let persistedAutoPreset = null
+  const dependencies = {
+    savedCalibrationPresets: presets,
+    calibration: original.calibration,
+    calibrationPresetBusy: false,
+    autoCalibrationPreset: autoPreset,
+    saveCalibrationPreset: async preset => preset,
+    deleteCalibrationPreset: async () => {},
+    setCalibrationPresetBusy() {},
+    setCalibrationPresetError() {},
+    setSavedCalibrationPresets: update => { presets = update(presets) },
+    setSelectedCalibrationPresetId() {},
+    setCalibrationPresetName() {},
+    setAutoCalibrationPreset: preset => { autoPreset = preset },
+    saveAutoCalibrationPreset: preset => { persistedAutoPreset = preset },
+    setAutoCalibrationActive() {},
+    setStatus() {},
+    async listCalibrationPresets() { return presets },
+  }
+  const rename = new Function(...Object.keys(dependencies), `${outputText}; return persistCalibrationPreset`)(...Object.values(dependencies))
+  await rename(original.id, 'New name', true)
+
+  assert.equal(presets[0].name, 'New name')
+  assert.equal(autoPreset.name, 'New name')
+  assert.equal(persistedAutoPreset.name, 'New name')
+})
+
 test('scale controls are managed by the panel and collapse after calibration or preset selection', () => {
   const functions = new Map()
   function visit(node) {
@@ -260,6 +312,7 @@ test('scale controls are managed by the panel and collapse after calibration or 
     calibrationDraft: { start: { x: 0, y: 0 }, end: { x: 100, y: 0 } },
     knownLength: '10', calibrationUnit: 'µm', imageSize: { x: 100 },
     savedCalibrationPresets: [{ id: 'camera', name: 'Camera', calibration: { pixelsPerUnit: 8, unit: 'mm' } }],
+    autoCalibrationPreset: null, setAutoCalibrationActive: noop,
     distance: (start, end) => Math.hypot(end.x - start.x, end.y - start.y),
     setCalibration: value => { applied = value },
     collapseScale: () => { collapsed++ },

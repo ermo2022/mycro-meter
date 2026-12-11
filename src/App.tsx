@@ -17,6 +17,7 @@ import matchingWorkerUrl from './sporeMatching.worker.ts?worker&url'
 import openCvUrl from '../vendor/opencv.js?url'
 import { boxContainsPoint, boxCorners, boxHandles, constrainBoxToImage, longAxisFirst, normalizeOrientedBox, resizeOrientedBox, rotateOrientedBox, type BoxHandle, type OrientedBox } from './boxGeometry'
 import { detectionsToMeasurements, imageRecordCsv, MAX_IMAGE_RECORD_CSV_BYTES, MAX_IMAGE_RECORD_IMAGE_PIXELS, MAX_IMAGE_RECORD_MEASUREMENTS, measurementSetBoxes, measurementSetCsv, parseImageRecordCsv, rawMeasurementsCsv, sortMeasurementsByMean, units, type Calibration, type ImageMeasurementData, type Measurement, type MeasurementMeanSortKey, type MeasurementSetImage, type Point, type Unit } from './measurementCsv'
+import { readAutoCalibrationPreset, saveAutoCalibrationPreset, type AutoCalibrationPreset } from './calibrationPreferences'
 
 type BoxRectangle = OrientedBox
 type BoxEditorState = { objectId: string; measurementId: number | null; rect: BoxRectangle; nearby?: boolean }
@@ -281,6 +282,8 @@ function App() {
   const [savedImageRecords, setSavedImageRecords] = useState<StoredImageRecord[]>([])
   const [savedSets, setSavedSets] = useState<StoredMeasurementSet[]>([])
   const [savedCalibrationPresets, setSavedCalibrationPresets] = useState<CalibrationPreset[]>([])
+  const [autoCalibrationPreset, setAutoCalibrationPreset] = useState<AutoCalibrationPreset | null>(() => readAutoCalibrationPreset())
+  const [autoCalibrationActive, setAutoCalibrationActive] = useState(false)
   const [selectedCalibrationPresetId, setSelectedCalibrationPresetId] = useState('')
   const [calibrationPresetName, setCalibrationPresetName] = useState('')
   const [calibrationPresetBusy, setCalibrationPresetBusy] = useState(false)
@@ -660,6 +663,10 @@ function App() {
   }, [language])
 
   useEffect(() => {
+    saveAutoCalibrationPreset(autoCalibrationPreset)
+  }, [autoCalibrationPreset])
+
+  useEffect(() => {
     window.localStorage.setItem('mycrometer-summary-method', summarySettings.method)
     window.localStorage.setItem('mycrometer-summary-extremes', String(summarySettings.extremes))
     window.localStorage.setItem('mycrometer-summary-decimals', String(summarySettings.decimals))
@@ -871,6 +878,7 @@ function App() {
   const applyImageRecord = (imageRecord: ImageMeasurementData, preserveDetectionSettings = false) => {
     detectionEpochRef.current += 1
     measurementGestureRef.current = null
+    if (!preserveDetectionSettings) setAutoCalibrationActive(false)
     setCalibration(imageRecord.calibration)
     setDesktopPanel(null)
     if (imageRecord.calibration && !preserveDetectionSettings) applyDetectionAreaDefaults(imageRecord.calibration, imageRecord.imageWidth)
@@ -944,15 +952,18 @@ function App() {
       setPendingImport(null)
       setMeasurements([])
       setBoxEditor(null)
-      setCalibration(null)
+      const autoPreset = !imageRecord && !preserveDetectionSettings ? autoCalibrationPreset : null
+      if (!preserveDetectionSettings) setAutoCalibrationActive(!!autoPreset)
+      setCalibration(autoPreset?.calibration ?? null)
       setDesktopPanel(null)
-      setSelectedCalibrationPresetId('')
-      setCalibrationPresetName('')
+      setSelectedCalibrationPresetId(autoPreset?.id ?? '')
+      setCalibrationPresetName(autoPreset?.name ?? '')
       setCalibrationDraft(null)
       setCalibrationLocked(false)
-      setTool('calibrate')
+      setTool(autoPreset ? 'measure' : 'calibrate')
       setZoom(1)
       setPan({ x: 0, y: 0 })
+      if (autoPreset) applyDetectionAreaDefaults(autoPreset.calibration, image.naturalWidth)
 
       if (detectedCircle) {
         const padding = Math.max(10, Math.round(detectedCircle.radius * 0.05))
@@ -962,12 +973,16 @@ function App() {
         const width = Math.min(image.naturalWidth - x, size)
         const height = Math.min(image.naturalHeight - y, size)
         setCrop({ x, y, width, height })
-        setStatus(`Circular image auto-cropped (confidence: ${(detectedCircle.confidence * 100).toFixed(0)}%) · calibration required`)
+        setStatus(autoPreset
+          ? `Calibration applied · ${autoPreset.name}`
+          : `Circular image auto-cropped (confidence: ${(detectedCircle.confidence * 100).toFixed(0)}%) · calibration required`)
         autoCircularCropAppliedRef.current = true
         pendingAutoCropRef.current = { crop: { x, y, width, height }, epoch }
       } else {
         if (!imageRecord) {
-          setStatus('Calibration required · click two points on a known scale bar')
+          setStatus(autoPreset
+            ? `Calibration applied · ${autoPreset.name}`
+            : 'Calibration required · click two points on a known scale bar')
         } else if (imageRecord.imageWidth === image.naturalWidth && imageRecord.imageHeight === image.naturalHeight) {
           applyImageRecord(imageRecord, preserveDetectionSettings)
         } else {
@@ -1062,6 +1077,7 @@ function App() {
     imageLoadEpochRef.current += 1
     resetAutoDetect()
     resetReviewRejections()
+    setAutoCalibrationActive(false)
     setImageBlob(null)
     setProcessingOpen(false)
     setMobilePanel(null)
@@ -1372,6 +1388,7 @@ function App() {
 
   const startCalibration = () => {
     setMobilePanel(null)
+    setAutoCalibrationActive(false)
     setTool('calibrate')
     setCalibrationDraft(null)
     setCalibrationLocked(false)
@@ -1383,6 +1400,7 @@ function App() {
     if (!preset) return
     setSelectedCalibrationPresetId(preset.id)
     setCalibrationPresetName(preset.name)
+    setAutoCalibrationActive(preset.id === autoCalibrationPreset?.id)
     setCalibration(preset.calibration)
     collapseScale()
     applyDetectionAreaDefaults(preset.calibration, imageSize?.x ?? 0)
@@ -1414,6 +1432,12 @@ function App() {
       setSavedCalibrationPresets((current) => [saved, ...current.filter((entry) => entry.id !== saved.id && !(source && duplicate && entry.id === id))])
       setSelectedCalibrationPresetId(saved.id)
       setCalibrationPresetName(saved.name)
+      if (autoCalibrationPreset?.id === id || autoCalibrationPreset?.id === duplicate?.id) {
+        const updatedAutoPreset = { id: saved.id, name: saved.name, calibration: saved.calibration }
+        setAutoCalibrationPreset(updatedAutoPreset)
+        saveAutoCalibrationPreset(updatedAutoPreset)
+        if (!renameOnly) setAutoCalibrationActive(true)
+      }
       setStatus(`Calibration preset saved · ${saved.name}`)
     } catch {
       setCalibrationPresetError(renameOnly ? 'Could not rename calibration preset' : 'Could not save calibration preset')
@@ -1434,6 +1458,7 @@ function App() {
     const pixels = distance(calibrationDraft.start, calibrationDraft.end)
     if (!Number.isFinite(length) || !Number.isFinite(pixels) || length <= 0 || pixels <= 0) return
     const nextCalibration = { pixelsPerUnit: pixels / length, unit: calibrationUnit }
+    setAutoCalibrationActive(false)
     setCalibration(nextCalibration)
     collapseScale()
     applyDetectionAreaDefaults(nextCalibration, imageSize?.x ?? 0)
@@ -1828,6 +1853,7 @@ function App() {
   }
 
   const scaleText = calibration ? `1 ${calibration.unit} = ${calibration.pixelsPerUnit.toFixed(2)} px` : t('Not calibrated')
+  const activeCalibrationPresetName = savedCalibrationPresets.find((preset) => preset.id === autoCalibrationPreset?.id)?.name ?? autoCalibrationPreset?.name
   const panelTitle = processingOpen ? calibration || measurements.length ? 'Crop image' : 'Crop and resample' : calibration || measurements.length ? 'Measurements' : imageSize ? 'Image scale' : setSnapshots.length ? 'Measurement set' : 'Open image'
   const boxMeasurements = measurements.filter((measurement): measurement is Extract<Measurement, { kind: 'box' }> => measurement.kind === 'box')
     .map((measurement) => ({ ...measurement, rect: longAxisFirst(measurement.rect) }))
@@ -2127,7 +2153,10 @@ function App() {
 
           {processingOpen && imageRef.current ? <ImageProcessingPanel image={imageRef.current} crop={crop} onCropChange={setCrop} reduction={reduction} onReductionChange={setReduction} measurementBounds={measurementBounds} preserveScale={!!calibration || measurements.length > 0} hasReference={!!sporeReference} onApply={processImage} onClose={() => { setProcessingOpen(false); setMobilePanel(null) }} t={t} /> : <>
           {(imageSize || imageBlob || setSnapshots.length > 0) && <nav className="sidebar-workflow" aria-label={t('Workflow')}>
-            {imageSize && <button ref={scaleToggleRef} type="button" data-panel="scale" aria-controls="image-scale-section" aria-expanded={desktopPanel === 'scale'} onClick={() => setDesktopPanel((panel) => panel === 'scale' ? null : 'scale')}>{t('Image scale')}</button>}
+            {imageSize && <button ref={scaleToggleRef} type="button" data-panel="scale" aria-controls="image-scale-section" aria-expanded={desktopPanel === 'scale'} onClick={() => setDesktopPanel((panel) => panel === 'scale' ? null : 'scale')}>
+              {t('Image scale')}
+              {autoCalibrationActive && activeCalibrationPresetName && <span className="default-calibration-badge" title={activeCalibrationPresetName}>{activeCalibrationPresetName}</span>}
+            </button>}
             {(imageBlob || setSnapshots.length > 0) && <button type="button" data-panel="results" aria-controls="sidebar-results" aria-expanded={desktopPanel === 'results'} onClick={() => setDesktopPanel((panel) => panel === 'results' ? null : 'results')}>{t('Results')}</button>}
           </nav>}
           {imageSize && <section id="image-scale-section" className="scale-section" data-mobile-group="scale">
@@ -2137,6 +2166,10 @@ function App() {
                 <span className="scale-summary-value">{scaleText}</span>
               </> : <button className="text-button" type="button" onClick={startCalibration}>{t('Calibrate')}</button>}
             </div>
+            {autoCalibrationActive && activeCalibrationPresetName && calibration && <div className="default-calibration-notice" role="status">
+              <strong>{t('Default calibration applied')}</strong>
+              <span>{activeCalibrationPresetName} · {scaleText}</span>
+            </div>}
             <div id="image-scale-settings">
             {calibration ? <button className="text-button scale-calibrate" type="button" onClick={startCalibration}>{t('Calibrate')}</button> : <>
             <div className="scale-readout">
@@ -2168,12 +2201,37 @@ function App() {
                   setCalibrationPresetError('')
                   void deleteCalibrationPreset(presetId).then(() => {
                     setSavedCalibrationPresets((current) => current.filter((entry) => entry.id !== presetId))
+                    if (autoCalibrationPreset?.id === presetId) {
+                      setAutoCalibrationPreset(null)
+                      setAutoCalibrationActive(false)
+                    }
                     setSelectedCalibrationPresetId('')
                     setCalibrationPresetName('')
                     setStatus('Calibration preset deleted')
                   }).catch(() => setCalibrationPresetError('Could not delete calibration preset')).finally(() => setCalibrationPresetBusy(false))
                 }}><Trash2 size={15} /></button>
               </div>}
+              {selectedCalibrationPresetId && calibration && <label className="calibration-auto-apply">
+                <input
+                  type="checkbox"
+                  checked={autoCalibrationPreset?.id === selectedCalibrationPresetId}
+                  disabled={calibrationPresetBusy}
+                  onChange={(event) => {
+                    if (event.target.checked) {
+                      setAutoCalibrationPreset({
+                        id: selectedCalibrationPresetId,
+                        name: calibrationPresetName,
+                        calibration,
+                      })
+                      setAutoCalibrationActive(true)
+                    } else if (autoCalibrationPreset?.id === selectedCalibrationPresetId) {
+                      setAutoCalibrationPreset(null)
+                      setAutoCalibrationActive(false)
+                    }
+                  }}
+                />
+                <span>{t('Automatically apply this preset to new images')}</span>
+              </label>}
               {calibrationPresetError && <p className="calibration-preset-error" role="alert">{t(calibrationPresetError)}</p>}
             </div>
             </div>
