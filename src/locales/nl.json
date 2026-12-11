@@ -252,6 +252,8 @@
     "Scale applies to all measurements in this image.": "De schaal geldt voor alle metingen in deze afbeelding.",
     "Set a scale to convert pixels into real units.": "Stel een schaal in om pixels om te rekenen naar echte eenheden.",
     "Calibration preset": "Kalibratie preset",
+    "Automatically apply this preset to new images": "Pas deze kalibratie automatisch toe op nieuwe afbeeldingen",
+    "Default calibration applied": "Standaardkalibratie toegepast",
     "Choose preset": "Kalibratie kiezen",
     "No saved presets": "Geen opgeslagen kalibraties",
     "Preset name": "Naam kalibratie",

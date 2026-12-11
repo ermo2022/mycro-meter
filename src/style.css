@@ -235,8 +235,9 @@ kbd { min-width: 15px; padding: 1px 3px; color: #59695b; border: 1px solid #b2c2
 .footer-spacer { flex: 1; }
 .measure-panel { min-height: 0; display: flex; flex-direction: column; border-left: 1px solid var(--line); background: #fafaf6; }
 .sidebar-workflow { display: flex; gap: 6px; padding: 10px 16px; border-bottom: 1px solid var(--line); }
-.sidebar-workflow button { flex: 1; min-height: 38px; padding: 0 10px; color: #43524a; border: 1px solid var(--line); border-radius: 4px; background: transparent; cursor: pointer; font-size: 12px; font-weight: 600; }
+.sidebar-workflow button { display: flex; align-items: center; justify-content: center; gap: 7px; flex: 1; min-height: 38px; padding: 0 10px; color: #43524a; border: 1px solid var(--line); border-radius: 4px; background: transparent; cursor: pointer; font-size: 12px; font-weight: 600; }
 .sidebar-workflow button[aria-expanded="true"] { color: var(--forest); background: #edf4d6; }
+.default-calibration-badge { max-width: 55%; overflow: hidden; padding: 3px 6px; color: #fff; border-radius: 3px; background: #24784b; font-size: 9px; font-weight: 700; line-height: 1; text-overflow: ellipsis; white-space: nowrap; }
 .sidebar-results, .results-content { display: contents; }
 @media (min-width: 561px) {
   .measure-panel:not([data-desktop-panel="scale"]) .scale-section,
@@ -259,12 +260,17 @@ kbd { min-width: 15px; padding: 1px 3px; color: #59695b; border: 1px solid #b2c2
 .scale-state { margin-left: auto; color: #68756c; font-size: 10px; }
 .is-calibrated .scale-state { color: #557a3e; }
 .scale-note { margin: 5px 0 0; color: #56645c; font-size: 11px; line-height: 1.4; }
+.default-calibration-notice { display: grid; gap: 3px; margin: 9px 0; padding: 10px 12px; color: #164b32; border: 2px solid #27814f; border-left-width: 6px; border-radius: 4px; background: #e6f4ea; font-size: 12px; line-height: 1.4; }
+.default-calibration-notice strong { font-size: 12px; font-weight: 700; }
+.default-calibration-notice span { font-family: var(--mono); font-size: 11px; overflow-wrap: anywhere; }
 .calibration-presets { display: grid; gap: 6px; margin-top: 7px; }
 .calibration-presets select, .calibration-presets input { min-width: 0; height: 32px; padding: 0 7px; border: 1px solid #dce1d7; border-radius: 3px; background: white; font-size: 11px; }
 .calibration-preset-name-row { min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr) max-content; gap: 6px; }
 .calibration-preset-name-row .button-small { height: 32px; white-space: nowrap; }
 .calibration-preset-actions { display: flex; align-items: center; justify-content: space-between; min-height: 32px; }
 .calibration-preset-actions .tool-button { width: 30px; height: 32px; }
+.calibration-auto-apply { display: flex; align-items: center; gap: 7px; color: #56645c; font-size: 11px; line-height: 1.4; }
+.calibration-presets .calibration-auto-apply input { width: 15px; height: 15px; flex: none; margin: 0; accent-color: var(--forest); }
 .calibration-preset-error { margin: 0; color: #8c332b; font-size: 11px; overflow-wrap: anywhere; }
 .detection-settings { padding: 16px 21px; border-bottom: 1px solid var(--line); }
 .detection-preview-open { min-height: 44px; flex-shrink: 0; }

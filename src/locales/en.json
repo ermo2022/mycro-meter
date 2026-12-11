@@ -252,6 +252,8 @@
     "Scale applies to all measurements in this image.": "Scale applies to all measurements in this image.",
     "Set a scale to convert pixels into real units.": "Set a scale to convert pixels into real units.",
     "Calibration preset": "Calibration preset",
+    "Automatically apply this preset to new images": "Automatically apply this preset to new images",
+    "Default calibration applied": "Default calibration applied",
     "Choose preset": "Choose preset",
     "No saved presets": "No saved presets",
     "Preset name": "Preset name",
